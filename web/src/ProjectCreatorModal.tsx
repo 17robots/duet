@@ -6,7 +6,7 @@ import type { DiscoveredProject } from "./types";
 
 const PARENT_DIR_KEY = "duet.projectParentDir.v1";
 
-export const PROJECT_ICON_PRESETS = ["", "🚀", "⚡", "🛠️", "📦", "🌐", "🤖", "🔬", "🎨", "📱", "🔒", "📊"] as const;
+export const PROJECT_ICON_PRESETS = ["", "●", "◆", "▲", "■", "◇", "◎", "❖", "▣"] as const;
 export const PROJECT_COLOR_PRESETS = ["", "#6366f1", "#7dd3fc", "#34d399", "#fbbf24", "#fb7185", "#c084fc", "#f97316", "#14b8a6"] as const;
 
 function deriveSlugFromGitUrl(rawUrl: string): string {
@@ -308,7 +308,7 @@ export function ProjectCreatorModal(props: ProjectCreatorModalProps) {
                 style="height:24px;width:44px;padding:0 4px;text-align:center;font-size:12px;"
                 type="text"
                 maxlength={4}
-                placeholder="✨"
+                placeholder="•"
                 value={metaIcon()}
                 onInput={(e) => setMetaIcon(e.currentTarget.value)}
               />

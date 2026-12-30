@@ -82,10 +82,48 @@ fn send_api_error(response: *http.Response, status: u16, msg: str) !io.IoErr {
   try send_json_value<ApiError>(response, status, .{ error: msg })
 }
 
+fn dir_has_dic_file(dir_path: str) bool {
+  region {
+    if !fs.exists(dir_path) { return false }
+    entries := fs.list(dir_path) catch { return false }
+    for entry in entries {
+      if strings.ends_with(entry.name, ".dic") { return true }
+    }
+    return false
+  }
+}
+
+fn detect_os_spellcheck_dict() bool {
+  // On non-Linux hosts (macOS / Windows), OS spellcheck dictionaries are built-in.
+  if !fs.exists("/etc/os-release") { return true }
+  if dir_has_dic_file("/usr/share/hunspell") { return true }
+  if dir_has_dic_file("/usr/share/myspell") { return true }
+  if dir_has_dic_file("/usr/share/myspell/dicts") { return true }
+  if dir_has_dic_file("/usr/local/share/hunspell") { return true }
+  return false
+}
+
 fn api_health(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
   region {
     host_id := ensure_relay_machine_id(app.eng)
-    body := strings.format(`{{"ok":true,"service":"duet","boot_id":{},"host_id":"{}"}}`, app.eng.boot_id, host_id)
+    ka_active := atomic.load_u64(&app.eng.keep_awake_active, atomic.Acquire) != 0
+    dict_ok := detect_os_spellcheck_dict()
+    hint := ""
+    if !dict_ok {
+      hint = "Install hunspell-en_us (Arch) or hunspell-en-us (Debian/Ubuntu/Fedora) to enable native OS red squiggles & right-click suggestions."
+    }
+    ka_str := "false"
+    if ka_active { ka_str = "true" }
+    dict_str := "false"
+    if dict_ok { dict_str = "true" }
+    body := strings.format(
+      `{{"ok":true,"service":"duet","boot_id":{},"host_id":"{}","keep_awake_active":{},"spellcheck_dict_available":{},"spellcheck_hint":"{}"}}`,
+      app.eng.boot_id,
+      host_id,
+      ka_str,
+      dict_str,
+      hint,
+    )
     try http.json(response, 200, body)
   }
 }
@@ -1326,7 +1364,7 @@ fn api_race_adopt(response: *http.Response, request: *const http.Request, app: *
       _ = set_run_archived(app.eng, lid, true)
       cleaned_losers += 1
     }
-    emit_event(app.eng, winner.id, "", "info", strings.format("🏆 Adopted as race winner ({})", detail))
+    emit_event(app.eng, winner.id, "", "info", strings.format("Adopted as race winner ({})", detail))
     try send_json_value<RaceAdoptResponse>(response, 200, .{
       ok: true,
       applied: applied,

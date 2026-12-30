@@ -720,7 +720,7 @@ fn run_coordinator_loop(eng: *Engine, run_id: str) {
               if hres.ok {
                 emit_event(eng, run_id, "", "info", strings.format("✓ Post-edit hook passed ({} · {}ms)", hook_cmd, hres.duration_ms))
               } else {
-                emit_event(eng, run_id, "", "info", strings.format("⚠ Post-edit hook exited {} ({})", hres.exit_code, hook_cmd))
+                emit_event(eng, run_id, "", "info", strings.format("Post-edit hook exited {} ({})", hres.exit_code, hook_cmd))
               }
             }
             if is_run_cancelled(eng, run_id) { break }
@@ -1895,6 +1895,118 @@ fn has_any_active_local_work(eng: *Engine) bool {
   return false
 }
 
+// OS idle-sleep inhibitor while agents are actively running (systemd-inhibit on Linux, caffeinate on macOS, PowerShell SetThreadExecutionState on Windows).
+nocopy struct KeepAwakeGuard {
+  active: bool,
+  child: *process.Child,
+  idle_since_ms: i64,
+  disabled: bool,
+}
+
+fn resolve_keep_awake_bin(has_systemd_inhibit: bool, has_caffeinate: bool, has_win_powershell: bool) str {
+  if has_systemd_inhibit { return "/usr/bin/systemd-inhibit" }
+  if has_caffeinate { return "/usr/bin/caffeinate" }
+  if has_win_powershell { return "C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe" }
+  return ""
+}
+
+fn release_keep_awake(guard: *KeepAwakeGuard) {
+  if !guard.active || guard.child == nil { return }
+  guard.active = false
+  guard.idle_since_ms = 0
+  process.terminate_tree(guard.child) catch {}
+  _ = process.wait(guard.child, false) catch .{}
+  process.close(guard.child)
+  guard.child = nil
+}
+
+fn sync_keep_awake(guard: *KeepAwakeGuard, has_active_work: bool, now_ms: i64) in region {
+  if guard.disabled { return }
+  if guard.active && guard.child != nil {
+    st := process.wait(guard.child, true) catch .{ finished: true }
+    if st.finished {
+      process.close(guard.child)
+      guard.child = nil
+      guard.active = false
+    }
+  }
+  if has_active_work {
+    guard.idle_since_ms = 0
+    if guard.active { return }
+    bin := resolve_keep_awake_bin(
+      fs.exists("/usr/bin/systemd-inhibit"),
+      fs.exists("/usr/bin/caffeinate"),
+      fs.exists("C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe"),
+    )
+    if bin.len == 0 {
+      guard.disabled = true
+      return
+    }
+    dev_null := fs.append("/dev/null") catch .{}
+    dev_null_open := fs.is_open(&dev_null)
+    defer {
+      if dev_null_open { fs.close(&dev_null) }
+    }
+    null_redir := process.Redirect{}
+    if dev_null_open {
+      null_redir = process.redirect(dev_null.descriptor)
+    }
+    if bin == "/usr/bin/systemd-inhibit" {
+      argv: [7]str = [
+        bin,
+        "--what=idle",
+        "--who=duet",
+        "--why=Active agent runs",
+        "--mode=block",
+        "sleep",
+        "86400",
+      ]
+      child := process.spawn(
+        bin,
+        argv[..],
+        .{ output: null_redir, error: null_redir, group: true },
+      ) catch {
+        return
+      }
+      guard.child = child
+      guard.active = true
+    } else if bin == "/usr/bin/caffeinate" {
+      argv: [4]str = [bin, "-i", "-t", "86400"]
+      child := process.spawn(
+        bin,
+        argv[..],
+        .{ output: null_redir, error: null_redir, group: true },
+      ) catch {
+        return
+      }
+      guard.child = child
+      guard.active = true
+    } else {
+      // Windows: call kernel32 SetThreadExecutionState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED = 0x80000001) and hold until killed
+      ps_script := `Add-Type -MemberDefinition '[DllImport("kernel32.dll")] public static extern uint SetThreadExecutionState(uint esFlags);' -Name Power -Namespace Duet; [Duet.Power]::SetThreadExecutionState(2147483649) | Out-Null; Start-Sleep -Seconds 86400`
+      argv: [7]str = [bin, "-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", ps_script]
+      child := process.spawn(
+        bin,
+        argv[..],
+        .{ output: null_redir, error: null_redir, group: true },
+      ) catch {
+        return
+      }
+      guard.child = child
+      guard.active = true
+    }
+    return
+  }
+  if !guard.active { return }
+  if guard.idle_since_ms == 0 {
+    guard.idle_since_ms = now_ms
+    return
+  }
+  if (now_ms - guard.idle_since_ms) >= 15_000 {
+    release_keep_awake(guard)
+  }
+}
+
 fn scheduler_loop_entry(args: *SchedulerArgs) {
   eng := args.eng
   cfg_watch := ConfigWatchState{}
@@ -1919,6 +2031,17 @@ fn scheduler_loop_entry(args: *SchedulerArgs) {
   last_shrink_ms := now0
   idle_sleep_ms: i64 = 500
   seen_wake_seq: u64 = 0
+  region ka_owner(label: "runner.keep_awake", limit: 1 * MiB) {
+  keep_awake: KeepAwakeGuard
+  region ka_env {
+    if strings.trim(process.environment_or("DUET_DISABLE_KEEP_AWAKE", "")) == "1" {
+      keep_awake.disabled = true
+    }
+  }
+  defer {
+    release_keep_awake(&keep_awake)
+    atomic.store_u64(&eng.keep_awake_active, 0, atomic.Release)
+  }
 
   for {
     // Event-driven wait: wakes immediately on wake_scheduler() (new work, cache invalidation,
@@ -2104,12 +2227,17 @@ fn scheduler_loop_entry(args: *SchedulerArgs) {
     if should_shrink {
       shrink_db_memory(eng)
     }
+    sync_keep_awake(&keep_awake, has_any_active_local_work(eng), unix_ms())
+    ka_val: u64 = 0
+    if keep_awake.active { ka_val = 1 }
+    atomic.store_u64(&eng.keep_awake_active, ka_val, atomic.Release)
     if had_activity || has_any_active_local_work(eng) || has_pending_thoughts(eng) {
       idle_sleep_ms = 500
     } else if idle_sleep_ms < 2500 {
       idle_sleep_ms *= 2
       if idle_sleep_ms > 2500 { idle_sleep_ms = 2500 }
     }
+  }
   }
 }
 

@@ -174,7 +174,7 @@ export function SettleSheetModal({
             <View style={s.fieldRow}>
               <Text style={s.label}>Commit changes before settling (optional)</Text>
               <Pressable onPress={() => void handleAiCommitMsg()} style={({ pressed }) => [s.miniBtn, pressStyle(pressed)]}>
-                <Text style={s.miniBtnTxt}>{genMsg ? "…" : "✨ AI Msg"}</Text>
+                <Text style={s.miniBtnTxt}>{genMsg ? "…" : "AI Msg"}</Text>
               </Pressable>
             </View>
             <TextInput
@@ -765,7 +765,7 @@ export function ContextUsageModal({
               style={({ pressed }) => [[s.primaryBtn, busy && { opacity: 0.5 }], pressStyle(pressed)]}
             >
               <Text style={s.primaryBtnTxt}>
-                {busy ? "Compacting…" : "🗜 Compact Context in Place"}
+                {busy ? "Compacting…" : "Compact Context in Place"}
               </Text>
             </Pressable>
           </>
@@ -1271,7 +1271,7 @@ export function SnoozeOptionsModal({
 // 10. THREAD GROUPS MANAGER & ASSIGNER MODAL
 // ============================================================
 
-const GROUP_ICONS = ["📁", "🔥", "🐛", "✨", "🚀", "🧪", "🔒", "📌"];
+const GROUP_ICONS = ["", "●", "◆", "▲", "■", "◇", "◎", "❖"];
 const GROUP_COLORS = ["#6366f1", "#10b981", "#f59e0b", "#ef4444", "#ec4899", "#06b6d4"];
 
 export function ThreadGroupManagerModal({
@@ -1291,7 +1291,7 @@ export function ThreadGroupManagerModal({
 }) {
   const { theme, s } = useExtrasStyles();
   const [name, setName] = useState("");
-  const [icon, setIcon] = useState("📁");
+  const [icon, setIcon] = useState("");
   const [color, setColor] = useState("#6366f1");
   const [busy, setBusy] = useState(false);
 
@@ -1379,7 +1379,7 @@ export function ThreadGroupManagerModal({
                 >
                   <StatusDot color={g.color || theme.accent} size={10} />
                   <Text style={s.cardLabel}>
-                    {g.icon || "📁"} {g.name} {active ? "✓" : ""}
+                    {g.icon ? `${g.icon} ` : ""}{g.name} {active ? "✓" : ""}
                   </Text>
                 </Pressable>
                 <Pressable onPress={() => deleteGroup(g)} style={s.miniBtn}>

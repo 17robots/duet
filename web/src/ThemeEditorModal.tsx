@@ -808,10 +808,13 @@ export function ThemeEditorModal(props: ThemeEditorModalProps) {
                                 appearanceMode: "light",
                                 theme: isLightThemeId(props.prefs.theme)
                                   ? props.prefs.theme
-                                  : "paper",
+                                  : props.prefs.preferredLightTheme || "paper",
                               }
                             : m.id === "dark" && isLightThemeId(props.prefs.theme)
-                              ? { appearanceMode: "dark", theme: "codex" }
+                              ? {
+                                  appearanceMode: "dark",
+                                  theme: props.prefs.preferredDarkTheme || "codex",
+                                }
                               : { appearanceMode: m.id },
                         )
                       }

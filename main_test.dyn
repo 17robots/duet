@@ -5108,5 +5108,96 @@ fn test_wave4c_doctor_auto_and_stall() {
     sw_payload := format_stall_warning_payload(60, "step_1")
     testing.expect(sw_payload == `{"silent_secs":60,"step_id":"step_1"}`, "stall warning payload should serialize cleanly")
     testing.expect(intern_event_kind("stall_warning") == "stall_warning", "stall_warning must intern cleanly")
+
+    // 4. Mise-managed CLI shims/installs must not trigger false-positive cli_shadowed warnings
+    testing.expect(
+      !is_cli_path_shadowed(
+        "/home/u/.local/share/mise/installs/github-17robots-duet/0.1.58/bin/duet",
+        "/home/u/.local/bin/duet",
+        true,
+        "/home/u/.local/share/mise/installs/github-17robots-duet/0.1.58/bin/duet",
+        "/home/u/.local/share/mise/shims/duet",
+      ),
+      "mise shim symlink at ~/.local/bin/duet should not report cli_shadowed",
+    )
+    testing.expect(
+      is_cli_path_shadowed(
+        "/usr/local/bin/duet",
+        "/home/u/.local/bin/duet",
+        true,
+        "/usr/local/bin/duet",
+        "/home/u/.local/bin/duet",
+      ),
+      "distinct binary shadowing ~/.local/bin/duet must still report cli_shadowed",
+    )
+
+    // 5. Keep-awake binary resolution prefers systemd-inhibit on Linux, caffeinate on macOS, PowerShell on Windows
+    testing.expect(
+      resolve_keep_awake_bin(true, false, false) == "/usr/bin/systemd-inhibit",
+      "Linux keep-awake should select systemd-inhibit",
+    )
+    testing.expect(
+      resolve_keep_awake_bin(false, true, false) == "/usr/bin/caffeinate",
+      "macOS keep-awake should select caffeinate",
+    )
+    testing.expect(
+      strings.ends_with(resolve_keep_awake_bin(false, false, true), "powershell.exe"),
+      "Windows keep-awake should select PowerShell SetThreadExecutionState",
+    )
+    testing.expect(
+      resolve_keep_awake_bin(false, false, false) == "",
+      "missing keep-awake binaries should safely no-op",
+    )
+
+    // 6. Wire-payload & SQLite list_runs performance budget guardrail
+    perf_eng := init_engine_with_db_path(
+      "duet.dcf",
+      "schemas/providers.schema.dcf",
+      "schemas/workflow.schema.dcf",
+      "web/dist",
+      ":memory:",
+    ) catch {
+      testing.expect(false, "failed to initialize perf guardrail engine")
+      return
+    }
+    defer close_engine(perf_eng)
+
+    now := unix_ms()
+    empty_steps: []StepRecord
+    for i in 0..50 {
+      region scratch {
+        r := RunRecord{
+          id: strings.format("run-perf-{}", i),
+          workspace: "perf",
+          workflow_name: "quick",
+          title: strings.format("Perf Guardrail Thread {}", i),
+          prompt: "Verify wire payload and query latency stay well within budget.",
+          status: "completed",
+          cwd: "/tmp/perf",
+          created_at: now + #cast(i64, i),
+          updated_at: now + #cast(i64, i),
+          finished_at: now + #cast(i64, i),
+        }
+        insert_run(perf_eng, r, empty_steps) catch {
+          testing.expect(false, "insert_run failed in perf guardrail")
+          return
+        }
+      }
+    }
+    t0 := unix_ms()
+    listed := list_runs(perf_eng, 1000)
+    elapsed_ms := unix_ms() - t0
+    testing.expect(listed.len == 50, "perf guardrail should list all 50 seeded runs")
+    testing.expect(elapsed_ms < 500, "list_runs(50) should finish well under 500ms")
+
+    wire_json := json.marshal<[]RunRecord>(listed) catch ""
+    testing.expect(wire_json.len > 0 && wire_json.len <= 256 * 1024, "50-run /api/runs wire payload must stay under 256 KiB")
+
+    etag1 := runs_list_etag(perf_eng, 1000)
+    etag2 := runs_list_etag(perf_eng, 1000)
+    testing.expect(etag1.len > 0 && etag1 == etag2, "runs_list_etag must be deterministic without mutations")
+
+    // 7. Spellcheck dictionary probe should never error
+    _ = detect_os_spellcheck_dict()
   }
 }

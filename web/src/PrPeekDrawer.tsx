@@ -65,13 +65,13 @@ interface PrGuideStop {
 }
 
 const REACTION_GLYPHS: Array<{ key: string; emoji: string; label: string }> = [
-  { key: "THUMBS_UP", emoji: "👍", label: "+1" },
-  { key: "HEART", emoji: "❤️", label: "Heart" },
-  { key: "ROCKET", emoji: "🚀", label: "Rocket" },
-  { key: "EYES", emoji: "👀", label: "Eyes" },
-  { key: "LAUGH", emoji: "😄", label: "Laugh" },
-  { key: "HOORAY", emoji: "🎉", label: "Hooray" },
-  { key: "THUMBS_DOWN", emoji: "👎", label: "-1" },
+  { key: "THUMBS_UP", emoji: "+1", label: "+1" },
+  { key: "HEART", emoji: "Heart", label: "Heart" },
+  { key: "ROCKET", emoji: "Rocket", label: "Rocket" },
+  { key: "EYES", emoji: "Eyes", label: "Eyes" },
+  { key: "LAUGH", emoji: "Laugh", label: "Laugh" },
+  { key: "HOORAY", emoji: "Hooray", label: "Hooray" },
+  { key: "THUMBS_DOWN", emoji: "-1", label: "-1" },
 ];
 
 function emojiForReaction(key: string): string {
@@ -1232,7 +1232,7 @@ export function PrPeekDrawer(props: PrPeekDrawerProps) {
                   when={props.onOpenRun}
                   fallback={
                     <span class="tp-tag" title={`Linked thread ${lt.run_id}`}>
-                      🔗 {lt.title || lt.run_id.slice(0, 8)}
+                      {lt.title || lt.run_id.slice(0, 8)}
                     </span>
                   }
                 >
@@ -1243,7 +1243,7 @@ export function PrPeekDrawer(props: PrPeekDrawerProps) {
                     title={`Open linked thread ${lt.title || lt.run_id}`}
                     onClick={() => props.onOpenRun?.(lt.run_id)}
                   >
-                    🔗 {lt.title || lt.run_id.slice(0, 8)} ↗
+                    {lt.title || lt.run_id.slice(0, 8)} ↗
                   </button>
                 </Show>
               )}
@@ -1718,7 +1718,7 @@ export function PrPeekDrawer(props: PrPeekDrawerProps) {
                                       setReactPickerCommentId((cur) => (cur === cm().id ? null : cm().id))
                                     }
                                   >
-                                    <Show when={isThreadBusy(`react:${cm().id}`)} fallback="☺+">
+                                    <Show when={isThreadBusy(`react:${cm().id}`)} fallback="+React">
                                       <Spinner size={10} />
                                     </Show>
                                   </button>

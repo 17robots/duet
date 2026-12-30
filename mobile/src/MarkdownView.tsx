@@ -1048,9 +1048,9 @@ function calloutPalette(kind: CalloutKind, theme: ThemePalette): { color: string
     case "TIP":
       return { color: theme.ok, bg: theme.okBg, icon: "✦" };
     case "WARNING":
-      return { color: theme.warn, bg: theme.warnBg, icon: "⚠" };
+      return { color: theme.warn, bg: theme.warnBg, icon: "!" };
     case "CAUTION":
-      return { color: theme.err, bg: theme.errBg, icon: "⛔" };
+      return { color: theme.err, bg: theme.errBg, icon: "!" };
     case "IMPORTANT":
       return { color: theme.synKeyword, bg: theme.accentBg, icon: "!" };
     case "NOTE":

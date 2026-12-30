@@ -4,7 +4,10 @@ import {
   createEffect,
   createMemo,
   createSignal,
+  onCleanup,
 } from "solid-js";
+import { Portal } from "@solidjs/web";
+import { WorkspaceMonogram, createSidebarShiftGuard } from "./workspaceVisuals";
 import {
   IconCheck,
   IconChevronDown,
@@ -143,6 +146,13 @@ export interface WorkspaceNavigatorProps {
   /** Optional machine switcher label when connected/paired with remotes */
   machineLabel?: string;
   onOpenMachineMenu?: () => void;
+  /** True when the OS Keep-Awake inhibitor is actively preventing idle sleep */
+  keepAwakeActive?: boolean;
+  /** Detected listening localhost dev servers */
+  livePorts?: Array<{ port: number; label: string; url: string }>;
+  onOpenPreviewUrl?: (url: string) => void;
+  /** Called when a user drops a folder onto the sidebar */
+  onDropFolder?: (pathOrName: string, isAbsolutePath: boolean) => void;
   /** Hover lifecycle callbacks */
   onHoverEnter: () => void;
   onHoverLeave: () => void;
@@ -276,6 +286,7 @@ export function WorkspaceNavigator(props: WorkspaceNavigatorProps) {
   const [navScope, setNavScope] = createSignal<NavScopeFilter>(loadNavScope());
   const [toolsOpen, setToolsOpen] = createSignal(false);
   const [moreToolsOpen, setMoreToolsOpen] = createSignal(false);
+  const [folderDropActive, setFolderDropActive] = createSignal(false);
   const interfaceMode = () => normalizeInterfaceMode(props.interfaceMode);
   const showHomeBoardPill = () =>
     shouldShowHomeBoardToggle({
@@ -332,6 +343,80 @@ export function WorkspaceNavigator(props: WorkspaceNavigatorProps) {
   let ovKeyNavUntil = 0;
   let ovLastGPressAt = 0;
   let toolsAnchorRef: HTMLDivElement | undefined;
+  let sidebarScrollRef: HTMLDivElement | undefined;
+  const shiftGuard = createSidebarShiftGuard();
+
+  // Floating Thread Hover Preview Card state (240ms intent delay, zero layout shift)
+  const [hoverCard, setHoverCard] = createSignal<{
+    item: NavItem;
+    top: number;
+    left: number;
+  } | null>(null);
+  let hoverCardTimer: number | null = null;
+  const clearHoverCard = () => {
+    if (hoverCardTimer !== null) {
+      window.clearTimeout(hoverCardTimer);
+      hoverCardTimer = null;
+    }
+    if (hoverCard() !== null) setHoverCard(null);
+  };
+  onCleanup(clearHoverCard);
+
+  const scheduleHoverCard = (item: NavItem, el: HTMLElement) => {
+    if (props.overview || !item.run) {
+      clearHoverCard();
+      return;
+    }
+    if (hoverCardTimer !== null) window.clearTimeout(hoverCardTimer);
+    hoverCardTimer = window.setTimeout(() => {
+      hoverCardTimer = null;
+      if (!el.isConnected || props.overview) return;
+      const rect = el.getBoundingClientRect();
+      const cardH = 148;
+      const maxTop = Math.max(12, window.innerHeight - cardH - 14);
+      const clampedTop = Math.max(12, Math.min(rect.top - 6, maxTop));
+      const left = Math.min(rect.right + 10, Math.max(16, window.innerWidth - 310));
+      setHoverCard({ item, top: clampedTop, left });
+    }, 240);
+  };
+
+  const isDevInstance = (() => {
+    try {
+      if (import.meta.env.DEV) return true;
+      const port = typeof window !== "undefined" ? window.location.port : "";
+      return Boolean(port && port !== "4321" && port !== "80" && port !== "443");
+    } catch {
+      return false;
+    }
+  })();
+
+  const formatHoverAgo = (ts: number): string => {
+    if (!ts || ts <= 0) return "";
+    const secs = Math.max(0, Math.floor((Date.now() - ts) / 1000));
+    if (secs < 60) return "just now";
+    const mins = Math.floor(secs / 60);
+    if (mins < 60) return `${mins}m ago`;
+    const hrs = Math.floor(mins / 60);
+    if (hrs < 24) return `${hrs}h ago`;
+    return `${Math.floor(hrs / 24)}d ago`;
+  };
+
+  // Track vertical positions of sidebar rows to suppress misclicks when background updates shift rows
+  createEffect(
+    () => [props.runs, props.workspaces, navScope(), collapsedWs().size] as const,
+    () => {
+      queueMicrotask(() => {
+        if (!sidebarScrollRef || !sidebarScrollRef.isConnected) return;
+        const tops = new Map<string, number>();
+        const scrollTop = sidebarScrollRef.scrollTop;
+        sidebarScrollRef.querySelectorAll<HTMLElement>("[data-nav-item-key]").forEach((row) => {
+          const k = row.getAttribute("data-nav-item-key");
+          if (k) tops.set(k, row.getBoundingClientRect().top + scrollTop);
+        });
+        shiftGuard.recordPositions(tops);
+      });
+    },
+  );
 
   const [ovSettled, setOvSettled] = createSignal(false);
 
@@ -1798,7 +1883,7 @@ export function WorkspaceNavigator(props: WorkspaceNavigatorProps) {
 
       {/* Single Morphing Navigator Surface: Hidden | Pinned Sidebar | Expanded Overview */}
       <aside
-        class={`nav-surface ${props.overview ? "mode-overview" : props.pinned ? "mode-pinned" : isOverlayPeek() ? "mode-peek" : "mode-hidden"} ${props.overviewClosing && !props.overview ? "is-ov-closing" : ""} ${props.altPeek ? "is-alt-peek" : ""} ${props.ctrlPeek ? "is-ctrl-peek" : ""}`}
+        class={`nav-surface ${props.overview ? "mode-overview" : props.pinned ? "mode-pinned" : isOverlayPeek() ? "mode-peek" : "mode-hidden"} ${props.overviewClosing && !props.overview ? "is-ov-closing" : ""} ${props.altPeek ? "is-alt-peek" : ""} ${props.ctrlPeek ? "is-ctrl-peek" : ""} ${folderDropActive() ? "is-folder-drop" : ""}`}
         aria-label={props.overview ? "Spatial Workspace Overview" : "Workspace Navigator"}
         onMouseEnter={() => {
           if (isOverlayPeek()) props.onHoverEnter();
@@ -1806,7 +1891,66 @@ export function WorkspaceNavigator(props: WorkspaceNavigatorProps) {
         onMouseLeave={() => {
           if (isOverlayPeek()) props.onHoverLeave();
         }}
+        onDragOver={(e) => {
+          if (!props.onDropFolder) return;
+          const types = e.dataTransfer?.types ?? [];
+          if (types.includes("Files") || types.includes("text/uri-list")) {
+            e.preventDefault();
+            if (e.dataTransfer) e.dataTransfer.dropEffect = "copy";
+            if (!folderDropActive()) setFolderDropActive(true);
+          }
+        }}
+        onDragLeave={(e) => {
+          if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
+            setFolderDropActive(false);
+          }
+        }}
+        onDrop={(e) => {
+          setFolderDropActive(false);
+          if (!props.onDropFolder) return;
+          const uriRaw = (e.dataTransfer?.getData("text/uri-list") || "").trim();
+          const firstUri = uriRaw
+            .split(/\r?\n/)
+            .map((l) => l.trim())
+            .find((l) => l && !l.startsWith("#") && l.startsWith("file://"));
+          if (firstUri) {
+            e.preventDefault();
+            e.stopPropagation();
+            const decoded = decodeURIComponent(firstUri.replace(/^file:\/\//i, "").replace(/^\/([A-Za-z]:\/)/, "$1"));
+            if (decoded) {
+              props.onDropFolder(decoded, true);
+              return;
+            }
+          }
+          const items = e.dataTransfer?.items;
+          if (items && items.length > 0) {
+            for (let i = 0; i < items.length; i++) {
+              const item = items[i];
+              if (item.kind !== "file") continue;
+              const file = item.getAsFile() as (File & { path?: string }) | null;
+              const absPath = (file?.path || "").trim();
+              const entry = (item as DataTransferItem & { webkitGetAsEntry?: () => any }).webkitGetAsEntry?.();
+              if (absPath && (absPath.startsWith("/") || /^[A-Za-z]:[\\/]/.test(absPath))) {
+                e.preventDefault();
+                e.stopPropagation();
+                props.onDropFolder(absPath, true);
+                return;
+              }
+              if (entry?.isDirectory && entry.name) {
+                e.preventDefault();
+                e.stopPropagation();
+                props.onDropFolder(String(entry.name), false);
+                return;
+              }
+            }
+          }
+        }}
       >
+        <Show when={folderDropActive()}>
+          <div class="nav-folder-drop-overlay">
+            <span>Drop folder to open as project</span>
+          </div>
+        </Show>
         {/* === EXPANDED OVERVIEW LAYER (fixed 100vw width inside clipping morph shell — zero inner reflow) === */}
         <Show when={showOverviewLayer()}>
           <div class={`nav-ov-layer ${props.overviewClosing && !props.overview ? "is-ov-closing" : ""}`}>
@@ -2080,7 +2224,10 @@ export function WorkspaceNavigator(props: WorkspaceNavigatorProps) {
                           >
                             {rowNumLabel()}
                           </span>
-                          <Show when={isHome()}>
+                          <Show
+                            when={isHome()}
+                            fallback={<WorkspaceMonogram name={row().ws} class="nav-ws-mono" />}
+                          >
                             <IconHome size={12} class="nav-ws-ico" />
                           </Show>
                           <Show
@@ -2458,6 +2605,17 @@ export function WorkspaceNavigator(props: WorkspaceNavigatorProps) {
                     {props.machineLabel}
                   </button>
                 </Show>
+                <Show when={!props.machineLabel && isDevInstance}>
+                  <span class="nav-env-pill" title="Development / non-default port instance">
+                    dev
+                  </span>
+                </Show>
+                <Show when={props.keepAwakeActive}>
+                  <span class="nav-awake-pill" title="System idle sleep inhibited while agents are working">
+                    <span class="nav-awake-dot" aria-hidden="true" />
+                    Awake
+                  </span>
+                </Show>
               </div>
 
               <div class="nav-head-actions">
@@ -2701,7 +2859,14 @@ export function WorkspaceNavigator(props: WorkspaceNavigatorProps) {
           >
             <div
               class="nav-ws-scroll"
-              ref={(el) => props.onBindScrollContainer?.("sidebar", el)}
+              ref={(el) => {
+                sidebarScrollRef = el;
+                props.onBindScrollContainer?.("sidebar", el);
+              }}
+              onScroll={() => clearHoverCard()}
+              onMouseLeave={() => clearHoverCard()}
+              onPointerDown={() => shiftGuard.noteUserInput()}
+              onKeyDown={() => shiftGuard.noteUserInput()}
             >
               <Show when={navScope() !== "all" && sidebarJumpItems().length === 0}>
                 <div class="nav-scope-empty">
@@ -2779,7 +2944,10 @@ export function WorkspaceNavigator(props: WorkspaceNavigatorProps) {
                           <Show when={props.altPeek && digit() !== null}>
                             <span class="nav-alt-keycap">{digit()}</span>
                           </Show>
-                          <Show when={isHome()}>
+                          <Show
+                            when={isHome()}
+                            fallback={<WorkspaceMonogram name={ws()} class="nav-ws-mono" />}
+                          >
                             <IconHome size={12} class="nav-ws-ico" />
                           </Show>
                           <Show
@@ -2885,18 +3053,28 @@ export function WorkspaceNavigator(props: WorkspaceNavigatorProps) {
                                   role="button"
                                   tabindex={0}
                                   class={`nav-item ${isItemFocused(item()) ? "is-focused" : ""} ${item().onStrip ? "on-strip" : ""} ${item().unread ? "is-unread" : ""} ${isDropCol() ? "is-drop-col" : ""}`}
+                                  data-nav-item-key={item().key}
                                   data-nav-drop-col={item().colId || undefined}
                                   data-nav-drop-col-ws={item().colId ? ws() : undefined}
                                   onPointerDown={(e) => {
+                                    shiftGuard.noteUserInput();
+                                    clearHoverCard();
                                     if (!item().colId && !item().run) return;
                                     if (e.target instanceof Element && e.target.closest("button, input")) return;
                                     props.onStartItemDrag?.(e, item(), "sidebar");
                                   }}
-                                  onMouseEnter={() => {
+                                  onMouseEnter={(e) => {
                                     if (item().run) props.onPrefetchRun(item().run!.id);
+                                    scheduleHoverCard(item(), e.currentTarget);
                                   }}
-                                  onContextMenu={(e) => props.onItemContextMenu?.(e, item())}
+                                  onMouseLeave={() => clearHoverCard()}
+                                  onContextMenu={(e) => {
+                                    clearHoverCard();
+                                    props.onItemContextMenu?.(e, item());
+                                  }}
                                   onClick={() => {
+                                    clearHoverCard();
+                                    if (shiftGuard.shouldIgnoreClick(item().key)) return;
                                     if (item().run && renamingRunId() === item().run!.id) return;
                                     props.onSelectItem(item());
                                   }}
@@ -3042,6 +3220,23 @@ export function WorkspaceNavigator(props: WorkspaceNavigatorProps) {
               </Show>
             </div>
 
+            <Show when={(props.livePorts?.length ?? 0) > 0 && props.onOpenPreviewUrl}>
+              <div class="nav-ports-strip" title="Active localhost dev servers — click to open in Preview">
+                <span class="nav-ports-label">Live</span>
+                <For each={(props.livePorts ?? []).slice(0, 4)} keyed={(p) => p.port}>
+                  {(p) => (
+                    <button
+                      type="button"
+                      class="nav-port-pill"
+                      title={`Open ${p().label ? `${p().label} (` : ""}${p().url}${p().label ? ")" : ""} in Preview`}
+                      onClick={() => props.onOpenPreviewUrl?.(p().url)}
+                    >
+                      :{p().port}
+                    </button>
+                  )}
+                </For>
+              </div>
+            </Show>
             <div class="nav-foot-right">
               <div class="nav-tools-anchor" ref={(el) => (toolsAnchorRef = el)}>
                 <button
@@ -3166,6 +3361,65 @@ export function WorkspaceNavigator(props: WorkspaceNavigatorProps) {
           </div>
         </Show>
       </aside>
+      <Show when={hoverCard()}>
+        {(hc) => {
+          const r = () => hc().item.run;
+          const liveAct = () => (r() ? props.liveActivityById[r()!.id] : "");
+          const excerpt = () =>
+            liveAct() ||
+            hc().item.snippet ||
+            (r()?.prompt ? cleanPromptText(r()!.prompt).slice(0, 160) : "");
+          const totalTokens = () =>
+            (r()?.context_tokens ?? 0) || ((r()?.input_tokens ?? 0) + (r()?.output_tokens ?? 0));
+          const tokenLabel = () => {
+            const n = totalTokens();
+            if (!n) return "";
+            return n >= 1000 ? `${(n / 1000).toFixed(1)}k tok` : `${n} tok`;
+          };
+          return (
+            <Portal mount={document.body}>
+              <div
+                class="nav-hover-card"
+                role="tooltip"
+                style={{ top: `${hc().top}px`, left: `${hc().left}px` }}
+              >
+                <div class="nav-hover-card-head">
+                  <span class="nav-hover-card-title">{hc().item.title}</span>
+                  <NavStatePill state={hc().item.state} />
+                </div>
+                <div class="nav-hover-card-meta">
+                  <Show when={hc().item.workspace && hc().item.workspace !== HOME_WS}>
+                    <WorkspaceMonogram name={hc().item.workspace} class="nav-hover-card-mono" />
+                    <span>{hc().item.workspace}</span>
+                  </Show>
+                  <Show when={r()?.worktree_branch}>
+                    <span class="nav-hover-card-sep">·</span>
+                    <span class="nav-hover-card-branch">{r()!.worktree_branch}</span>
+                  </Show>
+                  <Show when={r()?.workflow_name && r()!.workflow_name !== "chat"}>
+                    <span class="nav-hover-card-sep">·</span>
+                    <span>{r()!.workflow_name}</span>
+                  </Show>
+                </div>
+                <Show when={excerpt()}>
+                  <div class="nav-hover-card-excerpt">{excerpt()}</div>
+                </Show>
+                <div class="nav-hover-card-foot">
+                  <Show when={tokenLabel()}>
+                    <span class="nav-hover-card-diff">{tokenLabel()}</span>
+                  </Show>
+                  <Show when={r()?.effort}>
+                    <span class="nav-hover-card-sep">·</span>
+                    <span>{r()!.effort}</span>
+                  </Show>
+                  <span class="spacer" />
+                  <span class="nav-hover-card-time">{formatHoverAgo(hc().item.updatedAt)}</span>
+                </div>
+              </div>
+            </Portal>
+          );
+        }}
+      </Show>
     </>
   );
 }

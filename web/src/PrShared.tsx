@@ -3,6 +3,7 @@ import { parsePrUrl, prChecksSummary, type PrReference } from "@duet/core/pr";
 import { api } from "./api";
 import type { PrCheckItem, PrInspectResponse, PrSummary } from "./types";
 import { safeHttpUrl } from "./urlSafety";
+import { isSpellCheckEnabled } from "./spellcheck";
 
 export interface DiffFileChunk {
   file: string;
@@ -392,6 +393,7 @@ export function DiffInlineCommentForm(props: {
         class="settings-path-input slim"
         type="text"
         autofocus
+        spellcheck={isSpellCheckEnabled()}
         placeholder={props.placeholder}
         value={props.value}
         onInput={(e) => props.onInput(e.currentTarget.value)}

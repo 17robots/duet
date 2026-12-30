@@ -242,7 +242,7 @@ export function IssuesBrowserView({
                 style={[styles.labelChip, { backgroundColor: theme.accentBg, borderColor: theme.accentBorder }]}
               >
                 <Text style={[styles.tinyTxt, { color: theme.accent }]}>
-                  🧵 {lt.title || lt.run_id.slice(0, 8)} →
+                  {lt.title || lt.run_id.slice(0, 8)} →
                 </Text>
               </Pressable>
             ))}

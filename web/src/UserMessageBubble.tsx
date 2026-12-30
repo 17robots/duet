@@ -4,6 +4,7 @@ import { AuthorizedImage } from "./AuthorizedImage";
 import { IconBookmark, IconBranch, IconCheck, IconCopy, IconEdit, IconLink, IconPaperclip } from "./icons";
 import { RichText } from "./markdown";
 import { type ParsedAttachment, parseUserMessage } from "./MentionMenu";
+import { isSpellCheckEnabled } from "./spellcheck";
 
 function hasRichMarkdown(text: string): boolean {
   if (!text) return false;
@@ -399,6 +400,7 @@ export function UserMessageBubble(props: {
                 class="msg-rewind-textarea"
                 rows={3}
                 autofocus
+                spellcheck={isSpellCheckEnabled()}
                 value={editDraft()}
                 onInput={(e) => setEditDraft(e.currentTarget.value)}
                 onKeyDown={(e) => {

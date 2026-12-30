@@ -288,7 +288,7 @@ const DrawerThreadRow = React.memo(function DrawerThreadRow({
                 onTrigger: () => onApproveRun(run),
               }
             : {
-                label: "⏰ Snooze 1h",
+                label: "Snooze 1h",
                 color: theme.accent,
                 onTrigger: () => onSnoozeRun(run.id),
               }
@@ -1794,7 +1794,7 @@ export const NavigationDrawer = React.memo(function NavigationDrawer({
                   accessibilityRole="button"
                   accessibilityLabel="Open Settings"
                 >
-                  <Text style={[styles.navFootIconTxt, { color: theme.textMuted }]}>⚙</Text>
+                  <Text style={[styles.navFootIconTxt, { color: theme.textMuted }]}>≡</Text>
                   <Text style={[styles.navFootBtnTxt, { color: theme.textSoft }]}>Settings</Text>
                 </Pressable>
               </View>

@@ -331,7 +331,7 @@ export const MobileTabSwitcherSheet = memo(function MobileTabSwitcherSheet({
                         }
                       : onSnoozeRun
                         ? {
-                            label: "⏰ Snooze 1h",
+                            label: "Snooze 1h",
                             color: theme.accent,
                             onTrigger: () => onSnoozeRun(run),
                           }

@@ -370,8 +370,8 @@ export function ComputerUseScreen({ host, onDrivePrompt }: ComputerUseScreenProp
         </Pressable>
         {(
           [
-            { id: "zoom", label: "🔍 Zoom" },
-            { id: "click", label: "👆 Click" },
+            { id: "zoom", label: "Zoom" },
+            { id: "click", label: "Click" },
             { id: "double_click", label: "2×Click" },
             { id: "right_click", label: "R-Click" },
           ] as const
@@ -414,7 +414,7 @@ export function ComputerUseScreen({ host, onDrivePrompt }: ComputerUseScreenProp
           ]}
         >
           <Text style={[styles.ctrlTxt, { fontSize: 11.5, color: controlsOpen ? theme.accent : theme.textSoft }]}>
-            ⌨ Controls {controlsOpen ? "▾" : "▸"}
+            Controls {controlsOpen ? "▾" : "▸"}
           </Text>
         </Pressable>
       </ScrollView>

@@ -148,6 +148,8 @@ export interface AppearancePrefs {
 
   // Extended visual studio, typography, composer, triage, localization & guard prefs
   appearanceMode?: AppearanceMode;
+  preferredLightTheme?: ThemeId;
+  preferredDarkTheme?: ThemeId;
   interfaceMode?: InterfaceMode;
   customThemeVars?: Record<string, string>;
   customCss?: string;
@@ -177,6 +179,7 @@ export interface AppearancePrefs {
   openAtLastMessage?: boolean;
   renderMath?: boolean;
   suggestNextPrompt?: boolean;
+  spellcheck?: boolean;
   confirmDeleteThread?: boolean;
   confirmSettleThread?: boolean;
   confirmCloseTerminal?: boolean;
@@ -434,6 +437,18 @@ export function loadAppearance(): AppearancePrefs {
       ) {
         out.appearanceMode = parsed.appearanceMode;
       }
+      if (
+        parsed.preferredLightTheme &&
+        THEMES.some((t) => t.id === parsed.preferredLightTheme && t.mode === "light")
+      ) {
+        out.preferredLightTheme = parsed.preferredLightTheme;
+      }
+      if (
+        parsed.preferredDarkTheme &&
+        THEMES.some((t) => t.id === parsed.preferredDarkTheme && t.mode === "dark")
+      ) {
+        out.preferredDarkTheme = parsed.preferredDarkTheme;
+      }
       if (parsed.interfaceMode !== undefined) {
         out.interfaceMode = normalizeInterfaceMode(parsed.interfaceMode);
       }
@@ -511,6 +526,9 @@ export function loadAppearance(): AppearancePrefs {
       if (typeof parsed.renderMath === "boolean") out.renderMath = parsed.renderMath;
       if (typeof parsed.suggestNextPrompt === "boolean") {
         out.suggestNextPrompt = parsed.suggestNextPrompt;
+      }
+      if (typeof parsed.spellcheck === "boolean") {
+        out.spellcheck = parsed.spellcheck;
       }
       if (typeof parsed.confirmDeleteThread === "boolean") {
         out.confirmDeleteThread = parsed.confirmDeleteThread;
@@ -634,21 +652,33 @@ function resolveEffectiveTheme(prefs: AppearancePrefs): { theme: ThemeId; isLigh
       return { theme: prefs.theme, isLight: lum > 0.42 };
     }
   }
+  const lightFallback: ThemeId =
+    prefs.preferredLightTheme && isLightThemeId(prefs.preferredLightTheme)
+      ? prefs.preferredLightTheme
+      : isLightThemeId(prefs.theme)
+        ? prefs.theme
+        : "paper";
+  const darkFallback: ThemeId =
+    prefs.preferredDarkTheme && !isLightThemeId(prefs.preferredDarkTheme)
+      ? prefs.preferredDarkTheme
+      : !isLightThemeId(prefs.theme)
+        ? prefs.theme
+        : "codex";
   if (mode === "system") {
     const prefersLight =
       typeof window !== "undefined" &&
       typeof window.matchMedia === "function" &&
       window.matchMedia("(prefers-color-scheme: light)").matches;
     if (prefersLight) {
-      return { theme: isLightThemeId(prefs.theme) ? prefs.theme : "paper", isLight: true };
+      return { theme: lightFallback, isLight: true };
     }
-    return { theme: isLightThemeId(prefs.theme) ? "codex" : prefs.theme, isLight: false };
+    return { theme: darkFallback, isLight: false };
   }
   if (mode === "light") {
-    return { theme: isLightThemeId(prefs.theme) ? prefs.theme : "paper", isLight: true };
+    return { theme: isLightThemeId(prefs.theme) ? prefs.theme : lightFallback, isLight: true };
   }
   if (mode === "dark") {
-    return { theme: isLightThemeId(prefs.theme) ? "codex" : prefs.theme, isLight: false };
+    return { theme: isLightThemeId(prefs.theme) ? darkFallback : prefs.theme, isLight: false };
   }
   return { theme: prefs.theme, isLight: isLightThemeId(prefs.theme) };
 }
@@ -811,7 +841,10 @@ export function applyAppearance(prefs: AppearancePrefs): void {
   // Contrast & Glass opacity
   const contrastVal = prefs.contrast ?? 100;
   root.style.setProperty("--duet-contrast", String(contrastVal / 100));
+  root.style.setProperty("--duet-contrast-target", isLight ? "#000000" : "#ffffff");
+  root.style.setProperty("--duet-contrast-boost", `${Math.max(0, contrastVal - 100)}%`);
   root.setAttribute("data-contrast", contrastVal > 105 ? "high" : contrastVal < 95 ? "soft" : "normal");
+  root.setAttribute("data-spellcheck", prefs.spellcheck === false ? "off" : "on");
 
   const glassVal = prefs.glassOpacity ?? 100;
   root.style.setProperty("--duet-glass-opacity", String(glassVal / 100));
@@ -863,11 +896,15 @@ export function applyAppearance(prefs: AppearancePrefs): void {
     );
   }
   if (contrastVal > 105 && !customVars?.["--border"]) {
-    const boost = Math.min(0.45, 0.08 + ((contrastVal - 100) / 35) * 0.22);
-    const strongBoost = Math.min(0.65, 0.16 + ((contrastVal - 100) / 35) * 0.3);
+    const delta = contrastVal - 100;
+    const boost = Math.min(0.45, 0.08 + (delta / 35) * 0.22);
+    const strongBoost = Math.min(0.65, 0.16 + (delta / 35) * 0.3);
+    const textMix = Math.min(34, Math.round((delta / 35) * 30));
+    const thumbAlpha = Math.min(0.55, (isLight ? 0.32 : 0.36) + (delta / 35) * 0.16);
     const rgb = isLight ? "0, 0, 0" : "255, 255, 255";
+    const target = isLight ? "#000000" : "#ffffff";
     typoRules.push(
-      `:root { --border: rgba(${rgb}, ${boost.toFixed(3)}); --border-strong: rgba(${rgb}, ${strongBoost.toFixed(3)}); }`,
+      `:root { --border: rgba(${rgb}, ${boost.toFixed(3)}); --border-strong: rgba(${rgb}, ${strongBoost.toFixed(3)}); --text-soft: color-mix(in srgb, var(--text-soft) ${100 - textMix}%, ${target}); --text-muted: color-mix(in srgb, var(--text-muted) ${100 - textMix}%, ${target}); --scrollbar-thumb: rgba(${rgb}, ${thumbAlpha.toFixed(3)}); }`,
     );
   } else if (contrastVal < 95 && !customVars?.["--border"]) {
     const soften = Math.max(0.03, 0.062 - ((100 - contrastVal) / 35) * 0.035);

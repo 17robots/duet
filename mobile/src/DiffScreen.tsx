@@ -1217,7 +1217,7 @@ export const DiffScreen = forwardRef<DiffScreenHandle, DiffScreenProps>(function
                   onPress={() => void handleGenerateCommitMsg()}
                 >
                   <Text style={[styles.syncBtnTxt, { color: theme.accent }]}>
-                    {genMsgBusy ? "…" : "✨"}
+                    {genMsgBusy ? "…" : "AI"}
                   </Text>
                 </Pressable>
                 <Pressable

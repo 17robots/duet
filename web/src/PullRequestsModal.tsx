@@ -989,7 +989,7 @@ export function PullRequestsModal(props: PullRequestsModalProps) {
                               <span class="conn-badge err">✕ Changes requested</span>
                             </Show>
                             <Show when={mergeable() === "CONFLICTING"}>
-                              <span class="conn-badge err">⚠ Conflicts</span>
+                              <span class="conn-badge err">Conflicts</span>
                             </Show>
                             <Show when={tone() !== "none"}>
                               <span

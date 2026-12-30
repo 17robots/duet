@@ -1,9 +1,27 @@
-import { For, Show, createEffect, createMemo, createSignal, onCleanup } from "solid-js";
+import { For, Loading, Show, createEffect, createMemo, createSignal, lazy, onCleanup } from "solid-js";
 import { api } from "./api";
+const ImageAnnotatorModal = lazy(() => import("./ImageAnnotatorModal"), {
+  export: "ImageAnnotatorModal",
+});
 import { IconBranch, IconCommand, IconFileCode, IconPaperclip, IconSparkles } from "./icons";
 import { isComposerSubmitKey } from "./keybinds";
 import { type PromptSnippet, loadPromptSnippets } from "./snippets";
+import {
+  applyAllSpellFixes,
+  applySpellFix,
+  ignoreSpellWord,
+  isSpellCheckEnabled,
+  scanProseTypos,
+} from "./spellcheck";
+import { detectPastedSecrets, redactSecretsInText } from "./secretDetect";
 import type { CommandInfo, FileTreeEntry, SkillInfo } from "./types";
+import {
+  type ContextTag,
+  PROMPT_CLIP_LIMIT,
+  buildTaggedPrompt,
+  formatByteSize,
+} from "./taggedPrompt";
+export { type ContextTag, PROMPT_CLIP_LIMIT, buildTaggedPrompt };
 
 export type BuiltinSlashCommand =
   | "side"
@@ -66,8 +84,6 @@ BUILTIN_MAP.set("subagent", "delegate");
 BUILTIN_MAP.set("pr", "diff");
 BUILTIN_MAP.set("term", "terminal");
 
-export const PROMPT_CLIP_LIMIT = 12000;
-
 export interface MentionThreadOption {
   id: string;
   title: string;
@@ -75,16 +91,6 @@ export interface MentionThreadOption {
   status: string;
   updatedAt: number;
 }
-
-export type ContextTag =
-  | { kind: "file"; key: string; path: string; label: string; size?: number }
-  | { kind: "thread"; key: string; runId: string; title: string; workspace: string }
-  | { kind: "context"; key: string; source: "diff" | "terminal" | "pr"; label: string; description: string }
-  | { kind: "skill"; key: string; name: string; description: string; source: string }
-  | { kind: "command"; key: string; name: string; description: string; source: string }
-  | { kind: "image"; key: string; name: string; path: string; url: string }
-  | { kind: "attachment"; key: string; name: string; path: string; url: string; size: number; mime: string }
-  | { kind: "paste"; key: string; label: string; lines: number; content: string };
 
 const LIVE_CONTEXT_MENTIONS: Array<{ source: "diff" | "terminal" | "pr"; name: string; desc: string }> = [
   { source: "diff", name: "diff", desc: "Attach current Git working diff (staged & unstaged)" },
@@ -111,12 +117,6 @@ function loadPromptHistory(): string[] {
   } catch {
     return [];
   }
-}
-
-function formatByteSize(bytes: number): string {
-  if (bytes < 1024) return `${bytes}B`;
-  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)}KB`;
-  return `${(bytes / (1024 * 1024)).toFixed(1)}MB`;
 }
 
 interface DirCache {
@@ -159,120 +159,6 @@ async function loadDirContext(dir: string): Promise<DirCache> {
   });
   dirInFlight.set(key, p);
   return p;
-}
-
-/**
- * Expands any tagged skills, custom .md commands, and files into structured
- * context blocks prepended to the user's message before sending to the agent.
- */
-export async function buildTaggedPrompt(
-  rawPrompt: string,
-  tags: ContextTag[],
-  dir: string,
-): Promise<string> {
-  if (tags.length === 0) return rawPrompt;
-  const blocks: string[] = [];
-  for (const tag of tags) {
-    if (tag.kind === "skill") {
-      try {
-        const res = await api.skillRead(tag.name, dir);
-        blocks.push(
-          `<skill name="${res.name}" source="${res.source}">\n${res.content.slice(0, 14000)}\n</skill>`,
-        );
-      } catch {
-        blocks.push(`<skill name="${tag.name}" />`);
-      }
-    } else if (tag.kind === "command") {
-      try {
-        const res = await api.commandRead(tag.name, dir);
-        const rendered = res.content.replace(/\$ARGUMENTS/g, rawPrompt.trim());
-        blocks.push(
-          `<command name="${res.name}" source="${res.source}">\n${rendered.slice(0, 14000)}\n</command>`,
-        );
-      } catch {
-        blocks.push(`<command name="${tag.name}" />`);
-      }
-    } else if (tag.kind === "image") {
-      blocks.push(`[Attached image "${tag.name}" saved at: ${tag.path}]`);
-    } else if (tag.kind === "attachment") {
-      blocks.push(
-        `[Attached file "${tag.name}" (${formatByteSize(tag.size)}) saved at: ${tag.path}]`,
-      );
-    } else if (tag.kind === "paste") {
-      const pasteBody =
-        tag.content.length > PROMPT_CLIP_LIMIT
-          ? `${tag.content.slice(0, PROMPT_CLIP_LIMIT)}\n... (truncated)`
-          : tag.content;
-      blocks.push(`<pasted_snippet lines="${tag.lines}">\n${pasteBody}\n</pasted_snippet>`);
-    } else if (tag.kind === "thread") {
-      const escAttr = (v: string) => v.replace(/&/g, "&amp;").replace(/"/g, "&quot;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
-      const idAttr = escAttr(tag.runId);
-      const titleAttr = escAttr(tag.title || tag.runId);
-      const wsAttr = escAttr(tag.workspace || "main");
-      try {
-        const res = await api.exportRun(tag.runId);
-        const body = (res.markdown || "").trim();
-        const clipped =
-          body.length > PROMPT_CLIP_LIMIT
-            ? `${body.slice(0, PROMPT_CLIP_LIMIT)}\n... (truncated)`
-            : body;
-        blocks.push(
-          `<referenced_thread id="${idAttr}" title="${titleAttr}" workspace="${wsAttr}">\n${clipped || "(empty thread)"}\n</referenced_thread>`,
-        );
-      } catch {
-        blocks.push(`<referenced_thread id="${idAttr}" title="${titleAttr}" workspace="${wsAttr}" />`);
-      }
-    } else if (tag.kind === "context") {
-      if (tag.source === "diff") {
-        try {
-          const ov = await api.gitOverview(dir);
-          const diffBody = (ov.diff || "").slice(0, 14000);
-          blocks.push(
-            `<git_diff branch="${ov.branch || "HEAD"}">\n${diffBody || "(no local changes)"}\n</git_diff>`,
-          );
-        } catch {
-          blocks.push(`<git_diff branch="HEAD" />`);
-        }
-      } else if (tag.source === "terminal") {
-        try {
-          const tail = await api.terminalTail({ dir });
-          const outText = (tail.output || "").trim().slice(-6000);
-          blocks.push(
-            `<terminal_output cwd="${tail.cwd || dir}">\n${outText || "(no active terminal output)"}\n</terminal_output>`,
-          );
-        } catch {
-          blocks.push(`<terminal_output />`);
-        }
-      } else if (tag.source === "pr") {
-        try {
-          const prRes = await api.prsList(dir);
-          const lines = (prRes.prs ?? [])
-            .slice(0, 10)
-            .map((p) => `#${p.number} [${p.state}] ${p.title} (${p.head_ref} -> ${p.base_ref}) by @${p.author}`);
-          blocks.push(
-            `<pull_requests>\n${lines.join("\n") || "(no open pull requests)"}\n</pull_requests>`,
-          );
-        } catch {
-          blocks.push(`<pull_requests />`);
-        }
-      }
-    } else {
-      try {
-        const res = await api.filesRead(tag.path, dir);
-        if (!res.binary) {
-          const clipped =
-            res.content.length > PROMPT_CLIP_LIMIT
-              ? `${res.content.slice(0, PROMPT_CLIP_LIMIT)}\n... (truncated)`
-              : res.content;
-          blocks.push(`<file path="${res.path}">\n${clipped}\n</file>`);
-        }
-      } catch {
-        blocks.push(`<file path="${tag.path}" />`);
-      }
-    }
-  }
-  if (blocks.length === 0) return rawPrompt;
-  return `${blocks.join("\n\n")}\n\n${rawPrompt}`;
 }
 
 export type ParsedAttachment =
@@ -722,6 +608,8 @@ export function MentionComposer(props: MentionComposerProps) {
   const [commands, setCommands] = createSignal<CommandInfo[]>([]);
   const [snippets, setSnippets] = createSignal<PromptSnippet[]>(loadPromptSnippets());
   const [trigger, setTrigger] = createSignal<MentionTrigger | null>(null);
+  const [dismissedSecretsKey, setDismissedSecretsKey] = createSignal("");
+  const [annotatingImg, setAnnotatingImg] = createSignal<{ key: string; url: string; name: string } | null>(null);
 
   createEffect(
     () => true,
@@ -1477,6 +1365,79 @@ export function MentionComposer(props: MentionComposerProps) {
           } catch {}
           return;
         }
+        // Check for dropped directories via webkitGetAsEntry before falling back to regular files
+        const dtItems = e.dataTransfer?.items;
+        const dirEntries: Array<{ name: string; isDirectory?: boolean; createReader?: () => { readEntries: (cb: (entries: any[]) => void, err?: () => void) => void } }> = [];
+        const regularFiles: File[] = [];
+        if (dtItems && dtItems.length > 0) {
+          for (let i = 0; i < dtItems.length; i++) {
+            const item = dtItems[i];
+            if (item.kind !== "file") continue;
+            const entry = (item as DataTransferItem & { webkitGetAsEntry?: () => any }).webkitGetAsEntry?.();
+            if (entry && entry.isDirectory) {
+              dirEntries.push(entry);
+            } else {
+              const f = item.getAsFile();
+              if (f) regularFiles.push(f);
+            }
+          }
+        }
+        if (dirEntries.length > 0) {
+          e.preventDefault();
+          e.stopPropagation();
+          const IGNORED = new Set([".git", "node_modules", "dist", "build", ".next", "target", "__pycache__", ".venv", ".cache"]);
+          const walkDir = async (dirEntry: any, prefix: string, depth: number, out: string[], cap: number): Promise<void> => {
+            if (depth > 4 || out.length >= cap || !dirEntry?.createReader) return;
+            const reader = dirEntry.createReader();
+            const all: any[] = [];
+            while (true) {
+              const batch: any[] = await new Promise((resolve) =>
+                reader.readEntries((entries: any[]) => resolve(entries || []), () => resolve([])),
+              );
+              if (!batch.length) break;
+              all.push(...batch);
+              if (all.length > cap) break;
+            }
+            all.sort((a, b) => Number(Boolean(b.isDirectory)) - Number(Boolean(a.isDirectory)) || String(a.name).localeCompare(String(b.name)));
+            for (const child of all) {
+              if (out.length >= cap) break;
+              const name = String(child.name || "");
+              if (!name || IGNORED.has(name)) continue;
+              if (child.isDirectory) {
+                out.push(`${prefix}${name}/`);
+                await walkDir(child, `${prefix}  `, depth + 1, out, cap);
+              } else {
+                out.push(`${prefix}${name}`);
+              }
+            }
+          };
+          void Promise.all(
+            dirEntries.map(async (dir) => {
+              const lines: string[] = [];
+              await walkDir(dir, "  ", 0, lines, 120);
+              const dirName = String(dir.name || "folder");
+              const trunc = lines.length >= 120 ? "\n  … (truncated at 120 entries)" : "";
+              const content = `Dropped folder: ${dirName}/\n${lines.join("\n")}${trunc}`;
+              return {
+                kind: "paste" as const,
+                key: `folder:${dirName}:${Date.now()}:${Math.random().toString(36).slice(2, 6)}`,
+                label: `${dirName}/ (${lines.length} items)`,
+                lines: Math.max(1, lines.length),
+                content,
+              };
+            }),
+          ).then((chips) => {
+            if (chips.length > 0) {
+              props.onTagsChange([...props.tags, ...chips]);
+            }
+          });
+          if (regularFiles.length > 0) {
+            const dt = new DataTransfer();
+            for (const f of regularFiles) dt.items.add(f);
+            handleDroppedOrPickedFiles(dt.files);
+          }
+          return;
+        }
         if (e.dataTransfer?.files?.length) {
           e.preventDefault();
           e.stopPropagation();
@@ -1498,7 +1459,7 @@ export function MentionComposer(props: MentionComposerProps) {
       <Show when={dragActive()}>
         <div class="composer-drop-overlay">
           <IconPaperclip size={15} />
-          <span>Drop files or images to attach</span>
+          <span>Drop files, folders, or images to attach</span>
         </div>
       </Show>
 
@@ -1534,6 +1495,17 @@ export function MentionComposer(props: MentionComposerProps) {
                       />
                     </button>
                     <span class="ctx-chip-label">{(tag() as { name: string }).name}</span>
+                    <button
+                      type="button"
+                      class="ctx-chip-edit"
+                      title="Annotate screenshot (arrows, boxes, callouts)"
+                      onClick={() => {
+                        const t = tag() as { key: string; url: string; name: string };
+                        setAnnotatingImg({ key: t.key, url: t.url, name: t.name });
+                      }}
+                    >
+                      ✎
+                    </button>
                     <button
                       type="button"
                       class="ctx-chip-x"
@@ -2023,6 +1995,8 @@ export function MentionComposer(props: MentionComposerProps) {
                       data-draft-input={isLast() ? props.dataAttr : undefined}
                       class="tp-input composer-prose-seg"
                       rows={1}
+                      spellcheck={isSpellCheckEnabled()}
+                      autocorrect={isSpellCheckEnabled() ? "on" : "off"}
                       style={`height:${proseH()}px;`}
                       placeholder={
                         isLast()
@@ -2172,6 +2146,8 @@ export function MentionComposer(props: MentionComposerProps) {
           class={`tp-input ${useLiveMdBackdrop() ? "md-live-ta" : ""}`}
           rows={props.rows ?? 2}
           disabled={props.disabled}
+          spellcheck={isSpellCheckEnabled()}
+          autocorrect={isSpellCheckEnabled() ? "on" : "off"}
           placeholder={props.placeholder}
           value={props.value}
           onScroll={() => syncBackdropScroll()}
@@ -2447,6 +2423,120 @@ export function MentionComposer(props: MentionComposerProps) {
         }}
         />
       </div>
+      </Show>
+      <Show when={!props.disabled && detectPastedSecrets(props.value).length > 0}>
+        {(() => {
+          const secrets = () => detectPastedSecrets(props.value);
+          const secKey = () => secrets().map((s) => s.masked).join("|");
+          return (
+            <Show when={dismissedSecretsKey() !== secKey()}>
+              <div class="composer-secret-bar" role="alert">
+                <span class="composer-secret-dot" aria-hidden="true" />
+                <span class="composer-secret-txt">
+                  Detected {secrets().length === 1 ? secrets()[0].kind : `${secrets().length} possible secrets`}
+                  {" "}
+                  <code class="composer-secret-mask">{secrets()[0].masked}</code>
+                </span>
+                <button
+                  type="button"
+                  class="composer-secret-redact"
+                  onClick={() => {
+                    props.onValueChange(redactSecretsInText(props.value, secrets()));
+                    scheduleRaf(() => taRef?.focus());
+                  }}
+                >
+                  Redact {secrets().length > 1 ? "all" : "secret"}
+                </button>
+                <button
+                  type="button"
+                  class="composer-secret-dismiss"
+                  title="Keep raw value in prompt"
+                  onClick={() => setDismissedSecretsKey(secKey())}
+                >
+                  Keep
+                </button>
+              </div>
+            </Show>
+          );
+        })()}
+      </Show>
+      <Show when={isSpellCheckEnabled() && !props.disabled && scanProseTypos(props.value, 4).length > 0}>
+        {(() => {
+          const issues = () => scanProseTypos(props.value, 4);
+          return (
+            <div class="composer-spell-bar" role="region" aria-label="Spelling suggestions">
+              <span class="composer-spell-label">Spell</span>
+              <For each={issues()} keyed={(it) => `${it.start}:${it.word}`}>
+                {(it) => (
+                  <span class="composer-spell-chip">
+                    <button
+                      type="button"
+                      class="composer-spell-fix"
+                      title={
+                        it().kind === "duplicate"
+                          ? `Remove repeated word "${it().word}"`
+                          : `Replace "${it().word}" with "${it().suggestion}"`
+                      }
+                      onClick={() => {
+                        props.onValueChange(applySpellFix(props.value, it()));
+                        scheduleRaf(() => taRef?.focus());
+                      }}
+                    >
+                      <span class="composer-spell-bad">{it().word}</span>
+                      <span class="composer-spell-arrow">→</span>
+                      <span class="composer-spell-good">
+                        {it().kind === "duplicate" ? "remove dup" : it().suggestion}
+                      </span>
+                    </button>
+                    <Show when={it().kind === "typo"}>
+                      <button
+                        type="button"
+                        class="composer-spell-ignore"
+                        title={`Add "${it().word}" to personal dictionary`}
+                        aria-label={`Ignore ${it().word}`}
+                        onClick={() => ignoreSpellWord(it().word)}
+                      >
+                        ×
+                      </button>
+                    </Show>
+                  </span>
+                )}
+              </For>
+              <Show when={issues().length > 1}>
+                <button
+                  type="button"
+                  class="composer-spell-all"
+                  onClick={() => {
+                    props.onValueChange(applyAllSpellFixes(props.value, issues()));
+                    scheduleRaf(() => taRef?.focus());
+                  }}
+                >
+                  Fix all
+                </button>
+              </Show>
+            </div>
+          );
+        })()}
+      </Show>
+      <Show when={annotatingImg()}>
+        {(img) => (
+          <Loading fallback={null}>
+            <ImageAnnotatorModal
+              imageUrl={img().url}
+              imageName={img().name}
+              onClose={() => setAnnotatingImg(null)}
+              onSave={(uploaded) => {
+                props.onTagsChange(
+                  props.tags.map((t) =>
+                    t.key === img().key && t.kind === "image"
+                      ? { ...t, name: uploaded.name, path: uploaded.path, url: uploaded.url }
+                      : t,
+                  ),
+                );
+              }}
+            />
+          </Loading>
+        )}
       </Show>
     </div>
   );

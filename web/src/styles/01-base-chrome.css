@@ -1,11 +1,37 @@
+/* Non-inheriting CSS @property declarations prevent WebKitGTK full-subtree restyles during resize/scroll */
+@property --col-width {
+  syntax: "<length-percentage>";
+  inherits: false;
+  initial-value: 100%;
+}
+@property --sidebar-width {
+  syntax: "<length>";
+  inherits: false;
+  initial-value: 260px;
+}
+@property --duet-split-pos {
+  syntax: "<length-percentage>";
+  inherits: false;
+  initial-value: 50%;
+}
+@property --duet-scroll-progress {
+  syntax: "<number>";
+  inherits: false;
+  initial-value: 0;
+}
+
 :root {
   --canvas: #09090b;
   --surface: #0f1012;
   --surface-elevated: #151619;
   --surface-2: rgba(255, 255, 255, 0.036);
   --surface-3: rgba(255, 255, 255, 0.072);
-  --border: rgba(255, 255, 255, 0.062);
-  --border-strong: rgba(255, 255, 255, 0.13);
+  --border: rgba(255, 255, 255, 0.068);
+  --border-strong: rgba(255, 255, 255, 0.14);
+  --scrollbar-thumb: rgba(255, 255, 255, 0.24);
+  --scrollbar-thumb-hover: rgba(255, 255, 255, 0.42);
+  --duet-contrast-target: #ffffff;
+  --duet-contrast-boost: 0%;
   --focus-ring: rgba(147, 197, 253, 0.34);
   --focus-border: rgba(125, 211, 252, 0.32);
   --accent-soft: rgba(125, 211, 252, 0.1);
@@ -44,19 +70,118 @@
 * {
   box-sizing: border-box;
   scrollbar-width: thin;
-  scrollbar-color: rgba(255, 255, 255, 0.12) transparent;
+  scrollbar-color: var(--scrollbar-thumb) transparent;
 }
 
 *::-webkit-scrollbar {
-  width: 5px;
-  height: 5px;
+  width: 6px;
+  height: 6px;
 }
 *::-webkit-scrollbar-track {
   background: transparent;
 }
 *::-webkit-scrollbar-thumb {
-  background: rgba(255, 255, 255, 0.12);
+  background: var(--scrollbar-thumb);
   border-radius: 999px;
+}
+*::-webkit-scrollbar-thumb:hover {
+  background: var(--scrollbar-thumb-hover);
+}
+
+:root[data-theme="paper"],
+:root[data-theme="sepia"] {
+  --scrollbar-thumb: rgba(15, 23, 42, 0.24);
+  --scrollbar-thumb-hover: rgba(15, 23, 42, 0.42);
+  --duet-contrast-target: #000000;
+}
+
+/* Inline composer spell-check suggestion bar */
+.composer-spell-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 5px;
+  padding: 5px 8px 2px;
+  border-top: 1px dashed var(--border);
+  font-size: 11px;
+}
+.composer-spell-label {
+  font-size: 10px;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--text-dim);
+  margin-right: 2px;
+}
+.composer-spell-chip {
+  display: inline-flex;
+  align-items: center;
+  border-radius: 6px;
+  border: 1px solid var(--border-strong);
+  background: var(--surface-2);
+  overflow: hidden;
+}
+.composer-spell-fix {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 6px;
+  border: none;
+  background: transparent;
+  color: var(--text);
+  font-size: 11px;
+  cursor: pointer;
+}
+.composer-spell-fix:hover {
+  background: var(--accent-soft);
+}
+.composer-spell-bad {
+  color: var(--err);
+  text-decoration: underline wavy var(--err);
+  text-underline-offset: 2px;
+}
+.composer-spell-arrow {
+  color: var(--text-dim);
+  font-size: 10px;
+}
+.composer-spell-good {
+  color: var(--ok);
+  font-weight: 600;
+}
+.composer-spell-ignore {
+  border: none;
+  border-left: 1px solid var(--border);
+  background: transparent;
+  color: var(--text-muted);
+  padding: 2px 5px;
+  font-size: 11px;
+  line-height: 1;
+  cursor: pointer;
+}
+.composer-spell-ignore:hover {
+  color: var(--text);
+  background: var(--surface-3);
+}
+.composer-spell-all {
+  margin-left: auto;
+  padding: 2px 7px;
+  border-radius: 6px;
+  border: 1px solid color-mix(in srgb, var(--accent) 32%, transparent);
+  background: var(--accent-soft);
+  color: var(--accent);
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer;
+}
+.composer-spell-all:hover {
+  background: color-mix(in srgb, var(--accent) 22%, transparent);
+}
+
+/* Duty-cycled pulse/shimmer keyframes (discrete holds reduce idle GPU/compositor wakes) */
+@keyframes duet-duty-pulse {
+  0%, 35% { opacity: 0.48; }
+  45%, 75% { opacity: 1; }
+  85%, 100% { opacity: 0.48; }
 }
 
 html,

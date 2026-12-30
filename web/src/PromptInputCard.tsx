@@ -13,6 +13,7 @@ import {
 } from "@duet/core/prompts";
 import { For, Show, createEffect, createMemo, createSignal } from "solid-js";
 import { IconAlertTriangle, IconLock } from "./icons";
+import { isSpellCheckEnabled } from "./spellcheck";
 
 export {
   parsePromptSpec,
@@ -658,6 +659,7 @@ export function PromptInputCard(props: PromptInputCardProps) {
                     <textarea
                       class="prompt-textarea"
                       rows={4}
+                      spellcheck={isSpellCheckEnabled()}
                       placeholder={q().placeholder || "Write your detailed response… (Ctrl+Enter to submit)"}
                       value={String(answers()[q().id] ?? "")}
                       onInput={(e) =>

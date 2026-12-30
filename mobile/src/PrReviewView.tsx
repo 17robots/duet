@@ -896,7 +896,7 @@ export function PrReviewView({
                   style={[styles.labelChip, { backgroundColor: theme.accentBg, borderColor: theme.accentBorder }]}
                 >
                   <Text style={[styles.tinyTxt, { color: theme.accent }]}>
-                    🧵 {lt.title || lt.run_id.slice(0, 8)} →
+                    {lt.title || lt.run_id.slice(0, 8)} →
                   </Text>
                 </Pressable>
               ))}
@@ -1082,7 +1082,7 @@ export function PrReviewView({
                             </>
                           ) : (
                             <Text style={[styles.tinyTxt, { color: theme.textMuted }]}>
-                              👍 {c.reactions?.THUMBS_UP || ""} +
+                              +1 {c.reactions?.THUMBS_UP || ""} +
                             </Text>
                           )}
                         </Pressable>
@@ -1091,13 +1091,13 @@ export function PrReviewView({
                         <View style={[styles.btnWrap, { marginVertical: 4 }]}>
                           {(
                             [
-                              { k: "THUMBS_UP", e: "👍" },
-                              { k: "HEART", e: "❤️" },
-                              { k: "HOORAY", e: "🎉" },
-                              { k: "ROCKET", e: "🚀" },
-                              { k: "EYES", e: "👀" },
-                              { k: "CONFUSED", e: "😕" },
-                              { k: "THUMBS_DOWN", e: "👎" },
+                              { k: "THUMBS_UP", e: "+1" },
+                              { k: "HEART", e: "Heart" },
+                              { k: "HOORAY", e: "Hooray" },
+                              { k: "ROCKET", e: "Rocket" },
+                              { k: "EYES", e: "Eyes" },
+                              { k: "CONFUSED", e: "Hmm" },
+                              { k: "THUMBS_DOWN", e: "-1" },
                             ] as const
                           ).map((r) => (
                             <Pressable
@@ -1262,7 +1262,7 @@ export function PrReviewView({
                         <Text style={[styles.tinyTxt, { color: theme.accent }]}>Updating…</Text>
                       </>
                     ) : (
-                      <Text style={[styles.tinyTxt, { color: theme.accent }]}>👀 @{rev} ×</Text>
+                      <Text style={[styles.tinyTxt, { color: theme.accent }]}>Review @{rev} ×</Text>
                     )}
                   </Pressable>
                 ))}
@@ -1307,7 +1307,7 @@ export function PrReviewView({
                         <Text style={[styles.tinyTxt, { color: theme.textSoft }]}>Updating…</Text>
                       </>
                     ) : (
-                      <Text style={[styles.tinyTxt, { color: theme.textSoft }]}>👤 @{asg} ×</Text>
+                      <Text style={[styles.tinyTxt, { color: theme.textSoft }]}>@{asg} ×</Text>
                     )}
                   </Pressable>
                 ))}

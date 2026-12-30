@@ -3,6 +3,7 @@ import { api } from "./api";
 import { attachModalFocusTrap } from "./modalFocus";
 import { IconLink, IconSearch } from "./icons";
 import { RichText } from "./markdown";
+import { isSpellCheckEnabled } from "./spellcheck";
 import { openInExternalBrowser } from "./PrCard";
 import type { IssueSummary } from "./types";
 import { safeHttpUrl } from "./urlSafety";
@@ -581,7 +582,7 @@ export function IssuesModal(props: IssuesModalProps) {
                           <span style="color:var(--text-dim);">Linked threads:</span>
                           <For each={detail()!.linked_threads}>
                             {(lt) => (
-                              <span class="tp-tag">🔗 {lt.title || lt.run_id.slice(0, 8)}</span>
+                              <span class="tp-tag">{lt.title || lt.run_id.slice(0, 8)}</span>
                             )}
                           </For>
                         </div>
@@ -737,6 +738,7 @@ export function IssuesModal(props: IssuesModalProps) {
                         <textarea
                           class="settings-path-input"
                           style="width:100%;min-height:68px;resize:vertical;padding:7px 9px;font-size:12px;"
+                          spellcheck={isSpellCheckEnabled()}
                           placeholder="Leave a comment on this issue…"
                           value={commentBody()}
                           onInput={(e) => setCommentBody(e.currentTarget.value)}

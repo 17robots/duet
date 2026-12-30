@@ -1,4 +1,4 @@
-import type { ContextTag } from "./MentionMenu";
+import { type ContextTag, buildTaggedPrompt } from "./taggedPrompt";
 
 export const QUEUED_STORAGE_KEY = "duet.queuedByRun.v1";
 export const MAX_PERSISTED_TAG_CHARS = 24_000;
@@ -261,7 +261,6 @@ export async function expandQueuedMessagePrompt(msg: QueuedMessage, cwd: string)
   const attachments = msg.attachments ?? [];
   let base = msg.text;
   if (tags.length > 0) {
-    const { buildTaggedPrompt } = await import("./MentionMenu");
     base = await buildTaggedPrompt(base, tags, cwd || ".");
   }
   if (attachments.length > 0) {

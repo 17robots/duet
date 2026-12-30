@@ -238,6 +238,17 @@ function mountBootCrashFallback(root: HTMLElement, err: unknown) {
 }
 
 const appRoot = document.getElementById("app")!;
+// Clear inline pre-paint #duet-boot-shell before Solid mounts (Solid render() appends)
+appRoot.textContent = "";
+
+function BootShellFallback(props: { label: string }) {
+  return (
+    <div id="duet-boot-shell" aria-label={props.label}>
+      <div id="duet-boot-mark" aria-hidden="true">d</div>
+      <div id="duet-boot-status" role="status">{props.label}</div>
+    </div>
+  );
+}
 
 try {
   render(
@@ -263,23 +274,11 @@ try {
         }}
       >
         {initialGuestToken ? (
-          <Loading
-            fallback={
-              <div style="display:flex;align-items:center;justify-content:center;height:100vh;background:var(--bg);color:var(--text-muted);font:13px var(--font-sans);">
-                Loading shared thread…
-              </div>
-            }
-          >
+          <Loading fallback={<BootShellFallback label="Loading shared thread…" />}>
             <GuestThreadPage token={initialGuestToken} />
           </Loading>
         ) : (
-          <Loading
-            fallback={
-              <div style="display:flex;align-items:center;justify-content:center;height:100vh;background:var(--bg);color:var(--text-muted);font:13px var(--font-sans);">
-                Loading Duet…
-              </div>
-            }
-          >
+          <Loading fallback={<BootShellFallback label="Starting Duet…" />}>
             <App />
           </Loading>
         )}

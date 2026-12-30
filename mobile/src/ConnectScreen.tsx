@@ -488,7 +488,7 @@ export function ConnectScreen({
                     style={[styles.confirmUrlTxt, { color: isHttp ? theme.warn : theme.text }]}
                     numberOfLines={2}
                   >
-                    {isHttp ? "⚠ " : "🔒 "}
+                    {isHttp ? "HTTP · " : "HTTPS · "}
                     {u}
                   </Text>
                 );
