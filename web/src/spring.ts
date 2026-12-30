@@ -83,26 +83,41 @@ export function springScrollTo(
   }
 
   const omega = opts?.omega ?? 34;
+  const followBottom = Boolean(opts?.followBottom && axis === "top");
   const prev = map.get(el);
   if (prev && prev.rafId !== null) {
-    // Seamlessly redirect running spring while preserving current velocity!
+    // Seamlessly redirect running spring while preserving current velocity,
+    // EXCEPT when the browser externally clamped scrollTop (e.g. scrollHeight shrank
+    // when an older turn trimmed off the top) or when following bottom (never carry
+    // upward/negative velocity that would slingshot scrollTop back up the thread).
+    if (Math.abs(current - prev.pos) > 4) {
+      prev.vel = 0;
+    } else if (followBottom && prev.vel < 0) {
+      prev.vel = 0;
+    }
     prev.pos = current;
     prev.target = dest;
     prev.omega = omega;
-    prev.followBottom = Boolean(opts?.followBottom);
+    prev.followBottom = followBottom;
     prev.onFrame = opts?.onFrame;
     prev.onComplete = opts?.onComplete;
     return;
   }
 
+  const initialVel =
+    prev && Math.abs(current - prev.pos) <= 4
+      ? followBottom
+        ? Math.max(0, prev.vel)
+        : prev.vel
+      : 0;
   const state: SpringState = {
     rafId: null,
     pos: current,
     target: dest,
-    vel: prev ? prev.vel : 0,
+    vel: initialVel,
     lastTs: performance.now(),
     omega,
-    followBottom: Boolean(opts?.followBottom),
+    followBottom,
     onFrame: opts?.onFrame,
     onComplete: opts?.onComplete,
   };
@@ -127,15 +142,37 @@ export function springScrollTo(
   };
 
   stepSpring(0.008);
+  if (state.followBottom) {
+    if (state.pos > state.target) state.pos = state.target;
+    if (state.vel < 0) state.vel = 0;
+  }
   applyPos(state.pos);
 
   const tick = (now: number) => {
     const dtSec = Math.min(0.04, Math.max(0.001, (now - state.lastTs) / 1000));
     state.lastTs = now;
     if (state.followBottom && axis === "top") {
-      state.target = Math.max(0, el.scrollHeight - el.clientHeight);
+      const nextMax = Math.max(0, el.scrollHeight - el.clientHeight);
+      state.target = nextMax;
+      // If content shrank (e.g. oldest turn trimmed from top or old turn collapsed),
+      // the browser has already clamped el.scrollTop to nextMax. Snap state.pos down
+      // and settle immediately instead of winding up huge negative velocity!
+      if (state.pos >= nextMax - 0.5) {
+        state.pos = nextMax;
+        state.vel = 0;
+        applyPos(nextMax);
+        state.rafId = null;
+        map.delete(el);
+        state.onComplete?.();
+        return;
+      }
+      if (state.vel < 0) state.vel = 0;
     }
     stepSpring(dtSec);
+    if (state.followBottom) {
+      if (state.pos > state.target) state.pos = state.target;
+      if (state.vel < 0) state.vel = 0;
+    }
 
     if (Math.abs(state.pos - state.target) < 0.65 && Math.abs(state.vel) < 12) {
       applyPos(state.target);

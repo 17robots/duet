@@ -51,7 +51,7 @@ import { EffortModePicker, ModelPicker } from "./ModelPicker";
 import { ProposedPlanCard, extractProposedPlan } from "./ProposedPlanCard";
 import { savePromptSnippet } from "./snippets";
 import { cancelSpringScroll, isSpringScrolling, springScrollTo } from "./spring";
-import { evaluateStreamScroll } from "./streamScroll";
+import { STREAM_REATTACH_PX, evaluateStreamScroll } from "./streamScroll";
 import { SubagentCard } from "./SubagentCard";
 import { TaskProgressCard, type TaskStepItem, selectActiveTasks } from "./TaskProgressCard";
 import { loadAppearance, saveAndApplyAppearance } from "./themes";
@@ -1423,6 +1423,7 @@ export function ThreadPane(props: ThreadPaneProps) {
   let lastProgrammaticScrollTop = 0;
   let lastObservedScrollTop = 0;
   let lastObservedScrollHeight = 0;
+  let lastObservedClientHeight = 0;
   let userScrollIntentUntil = 0;
   let touchLastY: number | null = null;
   const [hasUnreadBelow, setHasUnreadBelow] = createSignal(false);
@@ -1454,12 +1455,17 @@ export function ThreadPane(props: ThreadPaneProps) {
     // the growing scrollHeight instead of snapping abruptly.
     if (pendingGlideRaf !== null || isSpringScrolling(streamRef, "top")) {
       lastObservedScrollHeight = streamRef.scrollHeight;
+      lastObservedClientHeight = streamRef.clientHeight;
       return;
     }
     const sh = streamRef.scrollHeight;
     const ch = streamRef.clientHeight;
     const targetTop = Math.max(0, sh - ch);
-    if (Math.abs(streamRef.scrollTop - targetTop) <= 1 && sh === lastObservedScrollHeight) {
+    if (
+      Math.abs(streamRef.scrollTop - targetTop) <= 1 &&
+      sh === lastObservedScrollHeight &&
+      ch === lastObservedClientHeight
+    ) {
       return;
     }
     programmaticScrollUntil = performance.now() + 200;
@@ -1467,6 +1473,7 @@ export function ThreadPane(props: ThreadPaneProps) {
     lastProgrammaticScrollTop = targetTop;
     lastObservedScrollTop = targetTop;
     lastObservedScrollHeight = sh;
+    lastObservedClientHeight = ch;
   };
   const schedulePinBottom = () => {
     if (
@@ -1498,6 +1505,7 @@ export function ThreadPane(props: ThreadPaneProps) {
       lastProgrammaticScrollTop = el.scrollTop;
       lastObservedScrollTop = el.scrollTop;
       lastObservedScrollHeight = el.scrollHeight;
+      lastObservedClientHeight = el.clientHeight;
       springScrollTo(el, "top", target, {
         omega,
         followBottom: true,
@@ -1506,12 +1514,14 @@ export function ThreadPane(props: ThreadPaneProps) {
           lastProgrammaticScrollTop = pos;
           lastObservedScrollTop = pos;
           lastObservedScrollHeight = el.scrollHeight;
+          lastObservedClientHeight = el.clientHeight;
         },
         onComplete: () => {
           programmaticScrollUntil = performance.now() + 140;
           lastProgrammaticScrollTop = el.scrollTop;
           lastObservedScrollTop = el.scrollTop;
           lastObservedScrollHeight = el.scrollHeight;
+          lastObservedClientHeight = el.clientHeight;
         },
       });
     };
@@ -1942,6 +1952,10 @@ export function ThreadPane(props: ThreadPaneProps) {
     );
   });
 
+  const isNearBottom = (threshold = 80) =>
+    !streamRef ||
+    Math.max(0, streamRef.scrollHeight - streamRef.clientHeight - streamRef.scrollTop) <= threshold;
+
   const smoothScrollToBottom = () => {
     userScrollIntentUntil = 0;
     glideToBottom(20);
@@ -1956,9 +1970,17 @@ export function ThreadPane(props: ThreadPaneProps) {
     const eRect = lastBubble.getBoundingClientRect();
     const targetTop = Math.max(0, eRect.top - cRect.top + streamRef.scrollTop - 12);
     programmaticScrollUntil = performance.now() + 260;
-    setStickBottom(false);
     streamRef.scrollTop = targetTop;
-    lastObservedScrollTop = streamRef.scrollTop;
+    const actualTop = streamRef.scrollTop;
+    const sh = streamRef.scrollHeight;
+    const ch = streamRef.clientHeight;
+    const maxScroll = Math.max(0, sh - ch);
+    const landedAtBottom = maxScroll - actualTop < STREAM_REATTACH_PX;
+    setStickBottom(landedAtBottom);
+    if (landedAtBottom) lastProgrammaticScrollTop = actualTop;
+    lastObservedScrollTop = actualTop;
+    lastObservedScrollHeight = sh;
+    lastObservedClientHeight = ch;
     return true;
   };
 
@@ -1983,6 +2005,8 @@ export function ThreadPane(props: ThreadPaneProps) {
             programmaticScrollUntil = performance.now() + 260;
             streamRef.scrollTop = targetTop;
             lastObservedScrollTop = streamRef.scrollTop;
+            lastObservedScrollHeight = streamRef.scrollHeight;
+            lastObservedClientHeight = streamRef.clientHeight;
           });
           return;
         }
@@ -2018,8 +2042,15 @@ export function ThreadPane(props: ThreadPaneProps) {
       }
       setHasUnreadBelow(false);
       if (newStepArrived) {
-        // New turn arrived while watching the bottom — smoothly glide it into view.
-        glideToBottom(20);
+        // New turn arrived while watching the bottom — if our optimistic send already
+        // brought us to the bottom (or the turn window just shifted), pin directly rather
+        // than kicking a redundant glide spring.
+        const maxS = Math.max(0, streamRef.scrollHeight - streamRef.clientHeight);
+        if (performance.now() - lastOptimisticSentAt < 2500 && maxS - streamRef.scrollTop <= 8) {
+          pinStreamToBottom();
+        } else {
+          glideToBottom(20);
+        }
         return;
       }
       // Coalesce into a single RAF-scheduled scroll pin per frame
@@ -2222,6 +2253,7 @@ export function ThreadPane(props: ThreadPaneProps) {
           if (diff > 0) streamRef.scrollTop = prevTop + diff;
           lastObservedScrollTop = streamRef.scrollTop;
           lastObservedScrollHeight = streamRef.scrollHeight;
+          lastObservedClientHeight = streamRef.clientHeight;
         }
         window.setTimeout(() => {
           autoLoadingHistory = false;
@@ -2275,8 +2307,10 @@ export function ThreadPane(props: ThreadPaneProps) {
     const curClientH = streamRef.clientHeight;
     const prevTop = lastObservedScrollTop;
     const prevHeight = lastObservedScrollHeight;
+    const prevClientH = lastObservedClientHeight || curClientH;
     lastObservedScrollTop = curTop;
     lastObservedScrollHeight = curHeight;
+    lastObservedClientHeight = curClientH;
 
     const decision = evaluateStreamScroll({
       now,
@@ -2285,6 +2319,7 @@ export function ThreadPane(props: ThreadPaneProps) {
       clientHeight: curClientH,
       prevScrollTop: prevTop,
       prevScrollHeight: prevHeight,
+      prevClientHeight: prevClientH,
       lastProgrammaticScrollTop,
       programmaticScrollUntil,
       userScrollIntentUntil,
@@ -3054,7 +3089,12 @@ export function ThreadPane(props: ThreadPaneProps) {
       });
       return;
     }
-    const wasAtBottom = stickBottom();
+    const wasAtBottom = stickBottom() || isNearBottom(80);
+    if (streamRef) {
+      lastObservedScrollTop = streamRef.scrollTop;
+      lastObservedScrollHeight = streamRef.scrollHeight;
+      lastObservedClientHeight = streamRef.clientHeight;
+    }
     lastOptimisticSentAt = performance.now();
     setOptimisticMsg({
       text: params.note,
@@ -6563,7 +6603,12 @@ export function ThreadPane(props: ThreadPaneProps) {
                         title="Interrupt current turn and send immediately"
                         onClick={() => {
                           const item = msg();
-                          const wasAtBottom = stickBottom();
+                          const wasAtBottom = stickBottom() || isNearBottom(80);
+                          if (streamRef) {
+                            lastObservedScrollTop = streamRef.scrollTop;
+                            lastObservedScrollHeight = streamRef.scrollHeight;
+                            lastObservedClientHeight = streamRef.clientHeight;
+                          }
                           lastOptimisticSentAt = performance.now();
                           setOptimisticMsg({
                             text: item.text || queuedMessagePreview(item),

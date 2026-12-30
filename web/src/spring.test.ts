@@ -92,4 +92,72 @@ describe("springScrollTo", () => {
     expect(isSpringScrolling(el, "top")).toBe(false);
     cancelSpringScroll(el, "top");
   });
+
+  test("followBottom never slingshots upward when scrollHeight shrinks and spring redirects", () => {
+    let curTop = 4200;
+    const rawEl = {
+      scrollLeft: 0,
+      scrollWidth: 0,
+      clientWidth: 0,
+      scrollHeight: 5120,
+      clientHeight: 800,
+      get scrollTop() {
+        return curTop;
+      },
+      set scrollTop(v: number) {
+        const maxS = Math.max(0, rawEl.scrollHeight - rawEl.clientHeight);
+        curTop = Math.max(0, Math.min(maxS, v));
+      },
+    };
+    const el = rawEl as unknown as HTMLElement & {
+      scrollTop: number;
+      scrollHeight: number;
+      clientHeight: number;
+    };
+
+    let completedCount = 0;
+    springScrollTo(el, "top", 4320, {
+      omega: 20,
+      followBottom: true,
+      onComplete: () => {
+        completedCount++;
+      },
+    });
+
+    let ts = performance.now();
+    for (let i = 0; i < 4 && pendingRafs.size > 0; i++) {
+      const next = [...pendingRafs.entries()][0];
+      pendingRafs.delete(next[0]);
+      ts += 16;
+      next[1](ts);
+    }
+
+    // Oldest turn (2000px) trimmed from top -> browser clamps scrollTop to 2320
+    el.scrollHeight = 3120;
+    curTop = 2320;
+    for (let i = 0; i < 2 && pendingRafs.size > 0; i++) {
+      const next = [...pendingRafs.entries()][0];
+      pendingRafs.delete(next[0]);
+      ts += 16;
+      next[1](ts);
+    }
+    expect(completedCount).toBe(1);
+    expect(isSpringScrolling(el, "top")).toBe(false);
+    expect(el.scrollTop).toBe(2320);
+
+    // New turn grows slightly and triggers another followBottom spring: must stay monotonic downward
+    el.scrollHeight = 3240;
+    springScrollTo(el, "top", 2440, { omega: 20, followBottom: true });
+    let prev = el.scrollTop;
+    expect(prev).toBeGreaterThanOrEqual(2320);
+    for (let i = 0; i < 30 && pendingRafs.size > 0; i++) {
+      const next = [...pendingRafs.entries()][0];
+      pendingRafs.delete(next[0]);
+      ts += 16;
+      next[1](ts);
+      expect(el.scrollTop).toBeGreaterThanOrEqual(prev - 0.01);
+      prev = el.scrollTop;
+    }
+    expect(el.scrollTop).toBe(2440);
+  });
 });

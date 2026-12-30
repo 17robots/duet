@@ -148,6 +148,47 @@ describe("evaluateStreamScroll", () => {
     expect(d.ignoreProgrammatic).toBe(true);
     expect(d.nextStickBottom).toBe(true);
   });
+
+  test("does not falsely unstick when oldest turn trims from top while new turn grows slightly", () => {
+    // scrollHeight shrank 5120 -> 3640 (-1480px) while browser clamped scrollTop 4320 -> 2820 (dist = 20)
+    const d = evaluateStreamScroll({
+      now: 7000,
+      scrollTop: 2820,
+      scrollHeight: 3640,
+      clientHeight: 800,
+      prevScrollTop: 4320,
+      prevScrollHeight: 5120,
+      prevClientHeight: 800,
+      lastProgrammaticScrollTop: 4320,
+      programmaticScrollUntil: 0,
+      userScrollIntentUntil: 0,
+      stickBottom: true,
+      autoLoadingHistory: false,
+    });
+    expect(d.unstickForUser).toBe(false);
+    expect(d.nextStickBottom).toBe(true);
+  });
+
+  test("does not falsely unstick when multi-line composer clears and expands stream clientHeight on send", () => {
+    // Composer shrank by 80px -> stream clientHeight grew 600 -> 680, clamping scrollTop 3000 -> 2920,
+    // while optimistic bubble grew scrollHeight 3600 -> 3710 (maxScroll = 3030, dist = 110)
+    const d = evaluateStreamScroll({
+      now: 8000,
+      scrollTop: 2920,
+      scrollHeight: 3710,
+      clientHeight: 680,
+      prevScrollTop: 3000,
+      prevScrollHeight: 3600,
+      prevClientHeight: 600,
+      lastProgrammaticScrollTop: 3000,
+      programmaticScrollUntil: 8500,
+      userScrollIntentUntil: 0,
+      stickBottom: true,
+      autoLoadingHistory: false,
+    });
+    expect(d.unstickForUser).toBe(false);
+    expect(d.nextStickBottom).toBe(true);
+  });
 });
 
 describe("shouldPreventStripArrowScroll", () => {

@@ -5,6 +5,7 @@ export interface StreamScrollSample {
   clientHeight: number;
   prevScrollTop: number;
   prevScrollHeight: number;
+  prevClientHeight?: number;
   lastProgrammaticScrollTop: number;
   programmaticScrollUntil: number;
   userScrollIntentUntil: number;
@@ -30,22 +31,46 @@ export interface StreamScrollDecision {
 export const STREAM_REATTACH_PX = 24;
 
 export function evaluateStreamScroll(s: StreamScrollSample): StreamScrollDecision {
+  const prevClientHeight = s.prevClientHeight && s.prevClientHeight > 0 ? s.prevClientHeight : s.clientHeight;
   const heightShrank = s.prevScrollHeight > 0 && s.scrollHeight < s.prevScrollHeight - 4;
-  const nextLastProgrammaticScrollTop = heightShrank
-    ? Math.min(s.lastProgrammaticScrollTop, s.scrollTop)
-    : s.lastProgrammaticScrollTop;
-
+  const clientHeightGrew = prevClientHeight > 0 && s.clientHeight > prevClientHeight + 1;
+  const prevMaxScroll = s.prevScrollHeight > 0 ? Math.max(0, s.prevScrollHeight - prevClientHeight) : 0;
   const maxScroll = Math.max(0, s.scrollHeight - s.clientHeight);
+  const maxScrollShrank = s.prevScrollHeight > 0 && maxScroll < prevMaxScroll - 2;
+  // Layout changes that shrink scrollHeight (e.g. oldest turn trimmed off top, turn collapsed)
+  // or grow clientHeight (e.g. multi-line composer clearing on send) cause the browser to clamp
+  // scrollTop downward by up to clampDelta even when the user never scrolled upward.
+  const clampDelta =
+    (s.prevScrollHeight > 0 ? Math.max(0, s.prevScrollHeight - s.scrollHeight) : 0) +
+    (prevClientHeight > 0 ? Math.max(0, s.clientHeight - prevClientHeight) : 0);
+
+  const nextLastProgrammaticScrollTop =
+    heightShrank || clientHeightGrew || maxScrollShrank
+      ? Math.min(s.lastProgrammaticScrollTop, s.scrollTop)
+      : s.lastProgrammaticScrollTop;
+
   const dist = Math.max(0, maxScroll - s.scrollTop);
   const userScrollingUpIntent = s.now < s.userScrollIntentUntil;
   const movedDown = !s.autoLoadingHistory && s.scrollTop > s.prevScrollTop + 1;
-  const movedUp = !s.autoLoadingHistory && s.scrollTop < s.prevScrollTop - 1 && dist > 2;
+  // When height shrinks while pinned (e.g. oldest turn trimmed from top or old turn collapsed)
+  // and a new turn grows slightly before the async scroll event fires, the browser's clamp
+  // reduces scrollTop by ~clampDelta + growth without any user upward scroll.
+  const shrinkClampGrace =
+    s.stickBottom && (heightShrank || maxScrollShrank) && !userScrollingUpIntent && dist <= 160;
+  const movedUpThreshold = clampDelta > 0 ? clampDelta + 2 : 1;
+  const movedUp =
+    !s.autoLoadingHistory &&
+    !shrinkClampGrace &&
+    s.scrollTop < s.prevScrollTop - movedUpThreshold &&
+    dist > 2;
   const scrolledUpPastProgrammatic =
     s.stickBottom &&
     !s.autoLoadingHistory &&
     !movedDown &&
     dist > 2 &&
     !heightShrank &&
+    !clientHeightGrew &&
+    !maxScrollShrank &&
     s.scrollTop < nextLastProgrammaticScrollTop - 8;
   const userMovedUp =
     movedUp || scrolledUpPastProgrammatic || (userScrollingUpIntent && !movedDown && dist > 2);
