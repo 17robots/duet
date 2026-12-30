@@ -2,6 +2,7 @@
 
 use "core/fmt"
 use "core/io"
+use "core/mem"
 use "core/slice"
 use "core/sync/atomic"
 use "core/encoding/json"
@@ -333,7 +334,7 @@ fn duet_state_dir() str in region {
     cached_len = slice.copy<u8>(cached_buf[..sd.len], sd.buf[..sd.len])
   }
   sync.release(&g_duet_state_dir)
-  if cached_len > 0 { return #clone(strings.from_bytes(cached_buf[..cached_len])) }
+  if cached_len > 0 { return mem.clone(strings.from_bytes(cached_buf[..cached_len])) }
   root := canonical_path(".")
   if root.len == 0 {
     root = process.current_directory() catch ""
@@ -358,7 +359,7 @@ fn json_cache_read(
   if hint == 0 { return "" }
   cap := hint
   for _ in 0..4 {
-    buf := #alloc([]u8, cap)
+    buf := #alloc_many(u8, cap)
     n: usize = 0
     need: usize = 0
     sync.lock(lock)
@@ -387,7 +388,7 @@ fn json_cache_store(
 ) {
   next: JsonCache
   in next.mem {
-    next.json = #clone(encoded)
+    next.json = mem.clone(encoded)
   }
   ts := unix_ms()
   old: JsonCache
@@ -409,7 +410,7 @@ fn eng_store_providers_cache(eng: *Engine, encoded: str) {
   }
   next: JsonCache
   in next.mem {
-    next.json = #clone(encoded)
+    next.json = mem.clone(encoded)
   }
   ts := unix_ms()
   old: JsonCache
@@ -426,7 +427,7 @@ fn eng_store_providers_cache(eng: *Engine, encoded: str) {
 fn build_config_box(cfg: *const DuetConfig) ConfigBox {
   box: ConfigBox
   in box.mem {
-    box.value = #clone(cfg.*)
+    box.value = mem.clone(cfg.*)
   }
   tb: usize = cfg.default_provider.len + cfg.database.len + cfg.workflows_dir.len
   ac: usize = 0
@@ -495,11 +496,11 @@ fn eng_config_clone(eng: *Engine) DuetConfig in region {
     sync.unlock(&eng.config_lock)
 
     provs: []ProviderConfig
-    if need_p > 0 { provs = #alloc([]ProviderConfig, need_p) }
+    if need_p > 0 { provs = #alloc_many(ProviderConfig, need_p) }
     args_flat: []str
-    if need_a > 0 { args_flat = #alloc([]str, need_a) }
+    if need_a > 0 { args_flat = #alloc_many(str, need_a) }
     text_buf: []u8
-    if need_t > 0 { text_buf = #alloc([]u8, need_t) }
+    if need_t > 0 { text_buf = #alloc_many(u8, need_t) }
     tb := tb_init(text_buf)
 
     ok := false
@@ -564,11 +565,11 @@ fn eng_copy_config_str(eng: *Engine, field_idx: u8) str in region {
   sync.unlock(&eng.config_lock)
   if need == 0 {
     if n == 0 { return "" }
-    return #clone(#cast(str, stack_buf[..n]))
+    return mem.clone(#cast(str, stack_buf[..n]))
   }
   cap := need
   for _ in 0..4 {
-    buf := #alloc([]u8, cap)
+    buf := #alloc_many(u8, cap)
     got: usize = 0
     retry_need: usize = 0
     sync.lock(&eng.config_lock)
@@ -658,14 +659,12 @@ fn is_numeric_ascii(s: str) bool {
   return true
 }
 
-fn pid_is_other_duet_serve(pid_text: str, self_pid: str) bool {
+fn pid_is_other_duet_serve(pid_text: str, self_pid: str) bool in region {
   if pid_text.len == 0 || !is_numeric_ascii(pid_text) { return false }
   if self_pid.len > 0 && pid_text == self_pid { return false }
-  region {
-    cmdline := read_text_capped(strings.format("/proc/{}/cmdline", pid_text), 512) catch ""
-    if cmdline.len == 0 { return false }
-    return strings.contains(cmdline, "duet") && strings.contains(cmdline, "serve")
-  }
+  cmdline := read_text_capped(strings.format("/proc/{}/cmdline", pid_text), 512) catch ""
+  if cmdline.len == 0 { return false }
+  return strings.contains(cmdline, "duet") && strings.contains(cmdline, "serve")
 }
 
 fn pid_file_has_live_duet_serve(pid_path: str, self_pid: str) bool {
@@ -674,6 +673,11 @@ fn pid_file_has_live_duet_serve(pid_path: str, self_pid: str) bool {
     raw := strings.trim(read_text_capped(pid_path, 64) catch "")
     return pid_is_other_duet_serve(raw, self_pid)
   }
+}
+
+fn fd_entry_matches_db(fd_dir: str, entry_name: str, abs_db_path: str, wal_path: str, shm_path: str) bool in region {
+  target := fs.read_link(strings.format("{}/{}", fd_dir, entry_name)) catch ""
+  return target == abs_db_path || target == wal_path || target == shm_path
 }
 
 fn pid_holds_db_path(pid_text: str, abs_db_path: str, rel_db: bool, self_cwd: str) bool {
@@ -688,13 +692,14 @@ fn pid_holds_db_path(pid_text: str, abs_db_path: str, rel_db: bool, self_cwd: st
     }
     wal_path := strings.format("{}-wal", abs_db_path)
     shm_path := strings.format("{}-shm", abs_db_path)
+    fd_scratch := region(label: "store.fd_scratch")
     for ent in entries {
-      region fd_scratch {
-        target := fs.read_link(strings.format("{}/{}", fd_dir, ent.name)) catch ""
-        if target == abs_db_path || target == wal_path || target == shm_path {
-          return true
-        }
+      #clear(&fd_scratch)
+      matched := false
+      in fd_scratch {
+        matched = fd_entry_matches_db(fd_dir, ent.name, abs_db_path, wal_path, shm_path)
       }
+      if matched { return true }
     }
     return false
   }
@@ -715,9 +720,15 @@ fn another_duet_serve_alive(db_path: str) bool {
     rel_db := !strings.starts_with(trimmed, "/")
     self_cwd := strings.trim(fs.read_link("/proc/self/cwd") catch "")
     proc_entries := fs.list("/proc") catch { return false }
+    pid_scratch := region(label: "store.pid_scratch")
     for ent in proc_entries {
       if !is_numeric_ascii(ent.name) { continue }
-      if !pid_is_other_duet_serve(ent.name, self_pid) { continue }
+      #clear(&pid_scratch)
+      is_other := false
+      in pid_scratch {
+        is_other = pid_is_other_duet_serve(ent.name, self_pid)
+      }
+      if !is_other { continue }
       if pid_holds_db_path(ent.name, abs_db, rel_db, self_cwd) { return true }
     }
     return false
@@ -1431,7 +1442,7 @@ fn init_engine_with_fallback(
 fn cfg_mutate_gate_enter(eng: *Engine) {
   sync.lock(&eng.cfg_mutate_lock)
   for eng.cfg_mutate_busy {
-    _ = sync.condition_wait_timeout(&eng.cfg_mutate_cond, &eng.cfg_mutate_lock, 100 * time.Millisecond) catch .TimedOut
+    _ = sync.condition_wait_timeout(&eng.cfg_mutate_cond, &eng.cfg_mutate_lock, 100 * time.Millisecond) catch {}
   }
   eng.cfg_mutate_busy = true
   sync.unlock(&eng.cfg_mutate_lock)
@@ -1770,7 +1781,7 @@ fn list_stale_running_local_runs(eng: *Engine, cutoff_ms: i64) []str in region {
     return empty
   }
   defer sqlite.done(&stmt)
-  out := #alloc([]str, 64)
+  out := #alloc_many(str, 64)
   idx: usize = 0
   for (sqlite.next(&stmt) catch false) && idx < out.len {
     out[idx] = sq_text(&stmt, 0)
@@ -1918,7 +1929,7 @@ fn push_event_ring_locked(eng: *Engine, id: i64, run_id: str, step_id: str, kind
     #clear(&rh.mem)
     rh.buf_pos = 0
     in rh.mem {
-      rh.buf = #alloc([]u8, 8192)
+      rh.buf = #alloc_many(u8, 8192)
     }
   }
   static_kind := intern_event_kind(kind)
@@ -1938,7 +1949,7 @@ fn push_event_ring_locked(eng: *Engine, id: i64, run_id: str, step_id: str, kind
         if total_len > 8192 {
           need = total_len
         }
-        rh.buf = #alloc([]u8, need)
+        rh.buf = #alloc_many(u8, need)
         rh.buf_pos = 0
       }
       tb := TextBuf{ buf: rh.buf, pos: rh.buf_pos, need: 0 }
@@ -2043,7 +2054,7 @@ fn flush_pending_thoughts_with_db(eng: *Engine, run_id: str, max_age_ms: i64, no
     } else {
       max_slots = MaxThoughtBufs
     }
-    tbuf := #alloc([]u8, max_slots * (ThoughtFlushBytes + 128))
+    tbuf := #alloc_many(u8, max_slots * (ThoughtFlushBytes + 128))
     tb := tb_init(tbuf)
     flushed: [MaxThoughtBufs]FlushedThought
     fc: usize = 0
@@ -2078,7 +2089,7 @@ fn flush_pending_thoughts(eng: *Engine, run_id: str) {
     } else {
       max_slots = MaxThoughtBufs
     }
-    tbuf := #alloc([]u8, max_slots * (ThoughtFlushBytes + 128))
+    tbuf := #alloc_many(u8, max_slots * (ThoughtFlushBytes + 128))
     tb := tb_init(tbuf)
     flushed: [MaxThoughtBufs]FlushedThought
     fc: usize = 0
@@ -2112,7 +2123,7 @@ fn has_pending_thoughts(eng: *Engine) bool {
 fn flush_stale_thoughts(eng: *Engine, now_ms: i64) usize {
   if atomic.load_u64(&eng.pending_thought_count, atomic.Acquire) == 0 { return 0 }
   region {
-    tbuf := #alloc([]u8, MaxThoughtBufs * (ThoughtFlushBytes + 128))
+    tbuf := #alloc_many(u8, MaxThoughtBufs * (ThoughtFlushBytes + 128))
     tb := tb_init(tbuf)
     flushed: [MaxThoughtBufs]FlushedThought
     fc: usize = 0
@@ -2165,7 +2176,7 @@ fn buffer_thought_delta(eng: *Engine, id: i64, run_id: str, step_id: str, text: 
   }
   region {
     // Pre-allocate scratch outside the mutex so the critical section is strictly allocation-free.
-    tbuf := #alloc([]u8, ThoughtFlushBytes + text.len + 256)
+    tbuf := #alloc_many(u8, ThoughtFlushBytes + text.len + 256)
     tb := tb_init(tbuf)
     to_write: [2]FlushedThought
     wc: usize = 0
@@ -2396,7 +2407,7 @@ fn derive_auto_title(prompt: str, workflow_name: str) str in region {
     if workflow_name.len > 0 { return workflow_name }
     return "New Thread"
   }
-  if line.len <= 56 { return #clone(line) }
+  if line.len <= 56 { return mem.clone(line) }
   cut: usize = 56
   for cut > 28 && line[cut] != ' ' {
     cut -= 1
@@ -2415,7 +2426,7 @@ fn insert_run(eng: *Engine, run: RunRecord, steps: []StepRecord) !io.IoErr {
     if strings.trim(auto_title).len == 0 {
       auto_title = derive_auto_title(run.prompt, run.workflow_name)
     }
-    step_needs := #alloc([]str, steps.len)
+    step_needs := #alloc_many(str, steps.len)
     for step, i in steps {
       needs_encoded := json.marshal<[]str>(step.needs) catch ""
       if needs_encoded.len > 0 {
@@ -2885,7 +2896,7 @@ fn settle_run_db(eng: *Engine, run_id: str, note: str) bool {
 
 fn settle_all_finished_db(eng: *Engine, workspace: str, note: str) []str in region {
   now := unix_ms()
-  ids_buf := #alloc([]str, 128)
+  ids_buf := #alloc_many(str, 128)
   count: usize = 0
   sqlite.checkout(&eng.db_gate)
   defer sqlite.checkin(&eng.db_gate)
@@ -3307,7 +3318,7 @@ fn read_event_row(stmt: *sqlite.Statement) EventRecord in region {
   k_static := intern_event_kind(#cast(str, k_raw))
   k_str := k_static
   if !(k_static.len > 0) {
-    k_str = #clone(#cast(str, k_raw))
+    k_str = mem.clone(#cast(str, k_raw))
   }
   return .{
     id: sqlite.integer(stmt, 0),
@@ -3601,8 +3612,8 @@ fn ring_read_after_attempt(
   out_need: *usize,
   out_wrapped: *bool,
 ) []EventRecord in region {
-  rows := #alloc([]EventRecord, rcap)
-  tbuf := #alloc([]u8, tcap)
+  rows := #alloc_many(EventRecord, rcap)
+  tbuf := #alloc_many(u8, tcap)
   tb := tb_init(tbuf)
   total: usize = 0
   complete: usize = 0
@@ -4370,7 +4381,7 @@ fn invalidate_app_settings_cache(eng: *Engine) {
 fn store_app_settings_cache_if_gen(eng: *Engine, encoded: str, expected_gen: u64) {
   next: JsonCache
   in next.mem {
-    next.json = #clone(encoded)
+    next.json = mem.clone(encoded)
   }
   ts := unix_ms()
   old: JsonCache
@@ -4409,23 +4420,6 @@ fn secret_raw_or_fallback(key: str, fallback: str) str in region {
   return fallback
 }
 
-fn default_app_settings() AppSettings {
-  return .{
-    vcs_preferred: "auto",
-    vcs_auto_cleanup: true,
-    default_mode: "default",
-    sound_enabled: true,
-    workspace_presets_json: "{}",
-    gitlab_url: "https://gitlab.com",
-    webhook_trigger_label: "duet",
-    permission_policy: "accept_edits",
-    dangerous_cmd_guard: true,
-    provider_permissions_json: "{}",
-    auto_compact_enabled: true,
-    auto_compact_pct: 80,
-  }
-}
-
 // Fast in-memory cached loader for non-secret AppSettings (zero SQLite / disk secret I/O on cache hit).
 fn load_app_settings_fast(eng: *Engine) AppSettings in region {
   cached_json := json_cache_read(
@@ -4437,13 +4431,14 @@ fn load_app_settings_fast(eng: *Engine) AppSettings in region {
     0,
   )
   if cached_json.len > 0 {
-    parsed := json.unmarshal<AppSettings>(cached_json) catch .{}
-    if parsed.vcs_preferred.len > 0 || parsed.permission_policy.len > 0 { return parsed }
+    for _ in 0..1 {
+      return json.unmarshal<AppSettings>(cached_json) catch { break }
+    }
   }
   sync.lock(&eng.settings_lock)
   read_gen := eng.settings_gen
   sync.unlock(&eng.settings_lock)
-  out := default_app_settings()
+  out := AppSettings{}
   sqlite.checkout(&eng.db_gate)
   prep := sq_prepare(eng.db, "SELECT key, value FROM app_settings") catch {
     sqlite.checkin(&eng.db_gate)
@@ -5067,7 +5062,7 @@ fn sync_imported_prompts_db(
         created_at: sqlite.integer(&stmt_ex, 9),
         answered_at: sqlite.integer(&stmt_ex, 10),
       }
-      ex_by_id[rec.id] = existing.len
+      #set(&ex_by_id, rec.id, existing.len)
       #push(&existing, rec)
     }
     sqlite.done(&stmt_ex)
@@ -5079,12 +5074,12 @@ fn sync_imported_prompts_db(
   same := existing.len == prompts.len
   if same {
     for p in prompts {
-      ex_idx := ex_by_id[p.id] catch existing.len
-      if ex_idx >= existing.len {
+      ex_idx_p := #get(&ex_by_id, p.id) catch nil
+      if ex_idx_p == nil {
         same = false
         break
       }
-      ex := existing[ex_idx]
+      ex := existing[ex_idx_p.*]
       if !(ex.step_id == p.step_id &&
           ex.title == p.title &&
           ex.description == p.description &&
@@ -5103,7 +5098,7 @@ fn sync_imported_prompts_db(
   prompt_ids: map[str]bool
   #reserve(&prompt_ids, prompts.len)
   for p in prompts {
-    prompt_ids[p.id] = true
+    #set(&prompt_ids, p.id, true)
   }
 
   tx_buf: [64]u8

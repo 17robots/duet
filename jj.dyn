@@ -17,7 +17,7 @@ fn run_jj_raw_limited(cwd: str, args: []str, output_limit: usize) CmdCaptured!io
   if dir.len == 0 { dir = "." }
   jj_bin := process.find_executable("jj") catch ""
   if jj_bin.len == 0 { fail .NotFound }
-  argv := #alloc([]str, args.len + 3)
+  argv := #alloc_many(str, args.len + 3)
   argv[0] = jj_bin
   argv[1] = "--no-pager"
   argv[2] = "--color=never"
@@ -288,7 +288,7 @@ fn get_jj_status_impl(dir: str, rev: str) JjStatusResponse in region {
   log_args: [6]str = ["log", "--no-graph", "--limit", "25", "-T", log_tmpl]
   log_out := run_jj_capture(dir, log_args[..])
 
-  changes_buf := #alloc([]JjChangeInfo, 32)
+  changes_buf := #alloc_many(JjChangeInfo, 32)
   change_cnt: usize = 0
   cur_change_id: str = ""
 
@@ -332,7 +332,7 @@ fn get_jj_status_impl(dir: str, rev: str) JjStatusResponse in region {
   ws_tmpl := `name ++ "\t" ++ target.change_id().short(8) ++ "\t" ++ target.description().first_line() ++ "\n"`
   ws_args: [4]str = ["workspace", "list", "-T", ws_tmpl]
   ws_out := run_jj_capture(dir, ws_args[..])
-  ws_buf := #alloc([]JjWorkspaceInfo, 32)
+  ws_buf := #alloc_many(JjWorkspaceInfo, 32)
   ws_cnt: usize = 0
   wp: usize = 0
   for wp < ws_out.len && ws_cnt < 32 {
@@ -883,7 +883,7 @@ fn detect_all_providers_uncached(eng: *Engine) []ProviderStatus in region {
     if c.enabled && c.kind == "provider" { extra_cnt += 1 }
   }
   if extra_cnt == 0 { return base }
-  out := #alloc([]ProviderStatus, base.len + extra_cnt)
+  out := #alloc_many(ProviderStatus, base.len + extra_cnt)
   idx: usize = 0
   for b in base {
     out[idx] = b
@@ -1046,7 +1046,7 @@ fn get_vcs_ship_status(cwd: str) VcsShipStatusResponse in region {
         res.pr_url = parsed.url
         res.pr_state = parsed.state
         if parsed.statusCheckRollup.len > 0 {
-          chk_out := #alloc([]VcsShipCheck, parsed.statusCheckRollup.len)
+          chk_out := #alloc_many(VcsShipCheck, parsed.statusCheckRollup.len)
           for item, i in parsed.statusCheckRollup {
             cname := item.name
             if cname.len == 0 { cname = item.context }
@@ -1084,7 +1084,7 @@ fn run_vcs_commit(cwd: str, message: str) VcsCommitResponse in region {
       return .{ ok: false, vcs_kind: "jj", error: err_s }
     }
     n_args: [1]str = ["new"]
-    _ = run_jj_raw(dir, n_args[..]) catch .{}
+    _ = run_jj_raw(dir, n_args[..]) catch {}
     out := strings.trim(cap.errors)
     if out.len == 0 { out = "Described change and started new working copy." }
     return .{ ok: true, vcs_kind: "jj", output: out }
@@ -1093,7 +1093,7 @@ fn run_vcs_commit(cwd: str, message: str) VcsCommitResponse in region {
   git_bin := process.find_executable("git") catch ""
   if git_bin.len == 0 { return .{ ok: false, vcs_kind: "git", error: "git not found on PATH" } }
   add_argv: [3]str = [git_bin, "add", "-A"]
-  _ = run_lab_cmd(git_bin, add_argv[..], dir) catch .{}
+  _ = run_lab_cmd(git_bin, add_argv[..], dir) catch {}
 
   cm_argv: [4]str = [git_bin, "commit", "-m", msg]
   cap := run_lab_cmd(git_bin, cm_argv[..], dir) catch err {

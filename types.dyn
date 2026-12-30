@@ -16,10 +16,10 @@ struct ProviderConfig {
 }
 
 struct DuetConfig {
-  default_provider: str,
-  port: u16,
-  database: str,
-  workflows_dir: str,
+  default_provider: str = "auto",
+  port: u16 = 4321,
+  database: str = ".duet/duet.sqlite3",
+  workflows_dir: str = "workflows",
   stall_warn_secs: i64 = 60,
   providers: []ProviderConfig,
 }
@@ -778,15 +778,15 @@ struct ConnectionTestResponse {
 }
 
 struct AppSettings {
-  vcs_preferred: str,
+  vcs_preferred: str = "auto",
   vcs_base_ref: str,
-  vcs_auto_cleanup: bool,
+  vcs_auto_cleanup: bool = true,
   default_effort: str,
-  default_mode: str,
+  default_mode: str = "default",
   auto_minimize_sides: bool,
   notify_enabled: bool,
-  sound_enabled: bool,
-  workspace_presets_json: str,
+  sound_enabled: bool = true,
+  workspace_presets_json: str = "{}",
   system_prompt: str,
   post_edit_hook: str,
   auto_audit_conductor: bool,
@@ -797,7 +797,7 @@ struct AppSettings {
   github_repos: str,
   linear_api_key: str,
   linear_team_key: str,
-  gitlab_url: str,
+  gitlab_url: str = "https://gitlab.com",
   gitlab_token: str,
   jira_url: str,
   jira_email: str,
@@ -806,14 +806,14 @@ struct AppSettings {
   discord_bot_token: str,
   discord_channel_id: str,
   webhook_trigger_secret: str,
-  webhook_trigger_label: str,
-  permission_policy: str,
-  dangerous_cmd_guard: bool,
-  provider_permissions_json: str,
+  webhook_trigger_label: str = "duet",
+  permission_policy: str = "accept_edits",
+  dangerous_cmd_guard: bool = true,
+  provider_permissions_json: str = "{}",
   daily_budget_usd: str,
   thread_budget_usd: str,
-  auto_compact_enabled: bool,
-  auto_compact_pct: i64,
+  auto_compact_enabled: bool = true,
+  auto_compact_pct: i64 = 80,
   auto_compact_idle: bool,
 }
 
@@ -1198,7 +1198,7 @@ struct ComputerStatusResponse {
 
 struct ComputerScreenshotRequest {
   window_id: i64,
-  show_pointer: bool,
+  show_pointer: bool = true,
 }
 
 struct ComputerScreenshotResponse {

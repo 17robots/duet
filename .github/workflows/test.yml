@@ -19,8 +19,8 @@ concurrency:
   cancel-in-progress: true
 
 env:
-  DYN_VERSION: 0.1.0-preview.100
-  DCF_VERSION: 0.18.16
+  DYN_VERSION: 0.1.0-preview.101
+  DCF_VERSION: 0.18.17
 
 jobs:
   linux:

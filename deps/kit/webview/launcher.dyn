@@ -183,19 +183,13 @@ pub fn matches_origin(uri: str, origin: str) bool {
 }
 
 /// Returns true when `uri` is allowed to load directly inside the WebView:
-/// `about:blank`, `about:srcdoc` (for sandboxed `<iframe srcdoc>` embeds),
-/// same-origin `http(s)` (treating `127.0.0.1:PORT` and `localhost:PORT`
+/// `about:blank`, same-origin `http(s)` (treating `127.0.0.1:PORT` and `localhost:PORT`
 /// as equivalent local origins), or same-origin `blob:`.
 pub fn is_allowed_webview_uri(uri: str, allowed_origin: str) bool {
   if uri.len == 0 { return false }
   if starts_with_icase(uri, "about:blank") {
     if uri.len == 11 { return true }
     next := uri[11]
-    return next == '#' || next == '?'
-  }
-  if starts_with_icase(uri, "about:srcdoc") {
-    if uri.len == 12 { return true }
-    next := uri[12]
     return next == '#' || next == '?'
   }
   if allowed_origin.len == 0 { return false }

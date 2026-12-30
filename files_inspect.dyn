@@ -12,6 +12,8 @@ use fi_zip "core/archive/zip"
 use clib "core/c"
 use "core/encoding/json"
 use fi_xml "core/encoding/xml"
+use "core/math"
+use "core/mem"
 use "core/strings"
 use "std/fs"
 use "std/net/http"
@@ -95,7 +97,7 @@ fn fi_read_prefix_bytes(path: str, max_bytes: usize) []u8!io.IoErr in region out
   defer fs.close(&f)
   info := try fs.file_metadata(&f)
   if !fs.is_file(info) { fail .NotFound }
-  buf := #alloc([]u8, max_bytes)
+  buf := #alloc_many(u8, max_bytes)
   used: usize = 0
   for used < max_bytes {
     n := try fs.read(&f, buf[used..max_bytes])
@@ -305,7 +307,7 @@ fn fi_strip_xml_doctype(src: []const u8) []const u8 in region {
     }
     end += 1
   }
-  out := #alloc([]u8, pos + (src.len - end))
+  out := #alloc_many(u8, pos + (src.len - end))
   for i in 0..pos { out[i] = src[i] }
   for i in end..src.len { out[pos + (i - end)] = src[i] }
   return out
@@ -495,7 +497,7 @@ fn fi_sqlite_list_tables(db: sqlite.Database, out: []str) usize!io.IoErr in regi
       continue
     }
     if col.kind == .Text {
-      out[n] = #clone(strings.from_bytes(col.bytes))
+      out[n] = mem.clone(strings.from_bytes(col.bytes))
       n += 1
     }
   }
@@ -520,14 +522,14 @@ fn fi_inspect_sqlite(full: str, req_table: str, offset_in: i64) str in region {
   if !(offset_in < 0) {
     offset = offset_in
   }
-  tables_buf := #alloc([]str, FiMaxSqliteTables)
+  tables_buf := #alloc_many(str, FiMaxSqliteTables)
   table_cnt: usize = 0
 
   db: sqlite.Database = nil
   opened := false
   d := fi_sqlite_open_ro(full, false) catch nil
   if d != nil {
-    cnt: usize = #max(usize)
+    cnt: usize = math.max_value<usize>()
     for {
       cnt = fi_sqlite_list_tables(d, tables_buf) catch {
         sqlite.close(d)
@@ -535,7 +537,7 @@ fn fi_inspect_sqlite(full: str, req_table: str, offset_in: i64) str in region {
       }
       break
     }
-    if cnt != #max(usize) {
+    if cnt != math.max_value<usize>() {
       db = d
       table_cnt = cnt
       opened = true
@@ -634,12 +636,14 @@ fn fi_inspect_sqlite(full: str, req_table: str, offset_in: i64) str in region {
   json.key(&w, "rows")
   json.array_begin(&w)
   row_cnt: usize = 0
+  cell_mem := region(label: "fi.sqlite_cell")
   for row_cnt < FiMaxSqliteRows {
     st := sqlite.step(&sstmt) catch { break }
     if st != .Row { break }
     json.array_begin(&w)
     for ci in 0..col_cnt {
-      region cell_mem {
+      #clear(&cell_mem)
+      in cell_mem {
         col := sqlite.column(&sstmt, ci) catch {
           json.text(&w, "")
           continue
@@ -698,7 +702,8 @@ fn fi_inspect_csv_tsv(full: str, delim: u8) str in region {
 
   pos: usize = 0
   row_cnt: usize = 0
-  cell_buf := #alloc([]u8, FiMaxCellBytes + 16)
+  cell_buf := #alloc_many(u8, FiMaxCellBytes + 16)
+  cell_mem := region(label: "fi.csv_cell")
 
   for pos < data.len && row_cnt < FiMaxSpreadsheetRows {
     // Skip completely empty bare newlines? No, match Python csv.reader:
@@ -751,7 +756,8 @@ fn fi_inspect_csv_tsv(full: str, delim: u8) str in region {
       }
 
       if col_cnt < FiMaxSpreadsheetCols {
-        region cell_mem {
+        #clear(&cell_mem)
+        in cell_mem {
           cell_str := fi_safe_utf8_text(cell_buf[..cell_len], FiMaxCellBytes)
           json.text(&w, cell_str)
         }
@@ -1204,7 +1210,7 @@ fn fi_inspect_pptx(full: str) str in region {
     if err == .Capacity { return fi_err_json("presentation exceeds 32 MB inspect limit") }
     return fi_err_json("failed to open pptx archive")
   }
-  items := #alloc([]FiSlideItem, 256)
+  items := #alloc_many(FiSlideItem, 256)
   n_items: usize = 0
   rd := fi_zip_reader(raw)
   for fi_zip.next(&rd) catch false {
@@ -1339,7 +1345,7 @@ fn fi_inspect_xlsx(full: str, req_table: str) str in region {
   total_bytes: usize = 0
 
   // 1. Parse xl/sharedStrings.xml if present
-  shared := #alloc([]str, 4096)
+  shared := #alloc_many(str, 4096)
   shared_cnt: usize = 0
   ss_ent: fi_zip.Entry
   if fi_zip_find_entry(raw, "xl/sharedStrings.xml", &ss_ent) {
@@ -1361,7 +1367,7 @@ fn fi_inspect_xlsx(full: str, req_table: str) str in region {
           strings.clear(&sibuf)
           if ev.self_closing {
             if shared_cnt == shared.len && shared.len < 65536 {
-              grown := #alloc([]str, shared.len * 2)
+              grown := #alloc_many(str, shared.len * 2)
               for k in 0..shared_cnt { grown[k] = shared[k] }
               shared = grown
             }
@@ -1377,12 +1383,12 @@ fn fi_inspect_xlsx(full: str, req_table: str) str in region {
         if fi_bytes.equal(fi_xml_local_name(ev.name), "si") && in_si {
           in_si = false
           if shared_cnt == shared.len && shared.len < 65536 {
-            grown := #alloc([]str, shared.len * 2)
+            grown := #alloc_many(str, shared.len * 2)
             for k in 0..shared_cnt { grown[k] = shared[k] }
             shared = grown
           }
           if shared_cnt < shared.len {
-            shared[shared_cnt] = #clone(strings.text(&sibuf))
+            shared[shared_cnt] = mem.clone(strings.text(&sibuf))
             shared_cnt += 1
           }
           strings.clear(&sibuf)
@@ -1398,11 +1404,11 @@ fn fi_inspect_xlsx(full: str, req_table: str) str in region {
   }
 
   // 2. Discover worksheets via xl/workbook.xml + xl/_rels/workbook.xml.rels (with fallback to xl/worksheets/sheet*.xml)
-  sheets := #alloc([]FiXlsxSheetRef, 128)
+  sheets := #alloc_many(FiXlsxSheetRef, 128)
   n_sheets: usize = 0
 
   // Parse workbook rels if present
-  rels := #alloc([]FiXmlRel, 128)
+  rels := #alloc_many(FiXmlRel, 128)
   n_rels: usize = 0
   rels_ent: fi_zip.Entry
   if fi_zip_find_entry(raw, "xl/_rels/workbook.xml.rels", &rels_ent) && rels_ent.uncompressed_size <= FiMaxXmlEntryBytes {
@@ -1573,7 +1579,7 @@ fn fi_inspect_xlsx(full: str, req_table: str) str in region {
       c_type := ""
       vbuf := strings.make_builder(64)
       isbuf := strings.make_builder(64)
-      row_vals := #alloc([]str, FiMaxSpreadsheetCols)
+      row_vals := #alloc_many(str, FiMaxSpreadsheetCols)
       row_col_cnt: usize = 0
       row_cnt: usize = 0
 
@@ -1631,7 +1637,7 @@ fn fi_inspect_xlsx(full: str, req_table: str) str in region {
                   val = raw_v
                 }
               }
-              row_vals[row_col_cnt] = #clone(truncate_utf8_bytes(sanitize_terminal_utf8(val), FiMaxCellBytes))
+              row_vals[row_col_cnt] = mem.clone(truncate_utf8_bytes(sanitize_terminal_utf8(val), FiMaxCellBytes))
               row_col_cnt += 1
             }
           } else if fi_bytes.equal(loc, "row") && in_row {
@@ -1716,7 +1722,7 @@ fn fi_inspect_epub(full: str) str in region {
     return fi_err_json("failed to open epub archive")
   }
 
-  chap_paths := #alloc([]str, FiMaxEpubChapters)
+  chap_paths := #alloc_many(str, FiMaxEpubChapters)
   n_chaps: usize = 0
 
   // 1. Try META-INF/container.xml -> OPF manifest + spine
@@ -1745,9 +1751,9 @@ fn fi_inspect_epub(full: str) str in region {
         opf_bytes := fi_zip_extract_bounded(opf_ent, FiMaxXmlEntryBytes) catch empty_ob
         if opf_bytes.len > 0 {
           opf_dir := fi_dirname(opf_path)
-          manifest := #alloc([]FiEpubManifestItem, 512)
+          manifest := #alloc_many(FiEpubManifestItem, 512)
           n_man: usize = 0
-          spine_ids := #alloc([]str, FiMaxEpubChapters)
+          spine_ids := #alloc_many(str, FiMaxEpubChapters)
           n_spine: usize = 0
           oscan := fi_xml.scanner(fi_strip_xml_doctype(opf_bytes))
           for fi_xml.next(&oscan) catch false {
@@ -1789,7 +1795,7 @@ fn fi_inspect_epub(full: str) str in region {
 
   // 2. Fallback: sorted .xhtml/.html/.htm entries in the ZIP
   if n_chaps == 0 {
-    all_html := #alloc([]str, 256)
+    all_html := #alloc_many(str, 256)
     n_html: usize = 0
     rd := fi_zip_reader(raw)
     for fi_zip.next(&rd) catch false {

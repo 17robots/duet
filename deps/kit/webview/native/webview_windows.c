@@ -377,10 +377,6 @@ static int is_allowed_navigation_wide(LPCWSTR uri, LPCWSTR allowed_origin) {
       (uri[11] == L'\0' || uri[11] == L'#' || uri[11] == L'?')) {
     return 1;
   }
-  if (_wcsnicmp(uri, L"about:srcdoc", 12) == 0 &&
-      (uri[12] == L'\0' || uri[12] == L'#' || uri[12] == L'?')) {
-    return 1;
-  }
   if (!allowed_origin || !allowed_origin[0]) return 0;
   size_t olen = wcslen(allowed_origin);
   if (_wcsnicmp(uri, allowed_origin, olen) == 0) {

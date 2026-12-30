@@ -1,6 +1,7 @@
 // Full-text search (FTS5), run fork, context compaction, markdown export, and usage summaries.
 
 use "core/io"
+use "core/mem"
 use "core/strings"
 use "vendor/sqlite"
 
@@ -13,7 +14,7 @@ fn make_snippet(text: str, q_lower: str) str in region {
   // Lowercase scan up to first 4KB
   scan_len := clean.len
   if scan_len > 4096 { scan_len = 4096 }
-  low := #alloc([]u8, scan_len)
+  low := #alloc_many(u8, scan_len)
   for i in 0..scan_len {
     c := clean[i]
     if c >= 'A' && c <= 'Z' { low[i] = c + 32 } else { low[i] = c }
@@ -29,7 +30,7 @@ fn make_snippet(text: str, q_lower: str) str in region {
   for end > start && end < clean.len && (clean[end] & 0xC0) == 0x80 {
     end -= 1
   }
-  sub := #alloc([]u8, end - start)
+  sub := #alloc_many(u8, end - start)
   for i in 0..(end - start) {
     ch := clean[start + i]
     if ch == '\n' || ch == '\r' || ch == '\t' { sub[i] = ' ' } else { sub[i] = ch }
@@ -74,7 +75,7 @@ fn search_runs_db(eng: *Engine, raw_query: str, limit: usize) []RunSearchHit in 
     empty: []RunSearchHit
     return empty
   }
-  q_low := #alloc([]u8, q.len)
+  q_low := #alloc_many(u8, q.len)
   for i in 0..q.len {
     c := q[i]
     if c >= 'A' && c <= 'Z' { q_low[i] = c + 32 } else { q_low[i] = c }
@@ -84,8 +85,8 @@ fn search_runs_db(eng: *Engine, raw_query: str, limit: usize) []RunSearchHit in 
 
   max_hits := limit
   if max_hits == 0 || max_hits > 40 { max_hits = 25 }
-  hits := #alloc([]RunSearchHit, max_hits)
-  matched_steps := #alloc([]str, max_hits)
+  hits := #alloc_many(RunSearchHit, max_hits)
+  matched_steps := #alloc_many(str, max_hits)
   hit_cnt: usize = 0
   fts_used := false
 
@@ -201,7 +202,7 @@ fn search_runs_db(eng: *Engine, raw_query: str, limit: usize) []RunSearchHit in 
         }
       }
       in out_reg {
-        hits[i].snippet = #clone(snip)
+        hits[i].snippet = mem.clone(snip)
         hits[i].match_source = src
       }
     }
@@ -232,7 +233,7 @@ fn fork_run_db(eng: *Engine, src_run_id: str, up_to_step_id: str, target_ws: str
   if base_title.len == 0 { base_title = derive_auto_title(src_run.prompt, src_run.workflow_name) }
   fork_title := strings.format("Fork: {}", base_title)
 
-  cloned_steps := #alloc([]StepRecord, keep_count)
+  cloned_steps := #alloc_many(StepRecord, keep_count)
   for i in 0..keep_count {
     st := src_steps[i]
     st.run_id = new_id
@@ -748,7 +749,7 @@ fn build_run_markdown_export(eng: *Engine, run_id: str) RunExportResponse!io.IoE
   }
 
   // Build safe filename slug
-  slug := #alloc([]u8, 40)
+  slug := #alloc_many(u8, 40)
   slen: usize = 0
   for i in 0..title.len {
     if slen >= 36 { break }
@@ -800,7 +801,7 @@ fn get_usage_summary_db(eng: *Engine) UsageSummaryResponse in region {
   sqlite.finalize(&s_tot)
 
   // By workspace
-  ws_rows := #alloc([]UsageBucket, 32)
+  ws_rows := #alloc_many(UsageBucket, 32)
   ws_n: usize = 0
   p_ws := sq_prepare(
     eng.db,
@@ -830,7 +831,7 @@ fn get_usage_summary_db(eng: *Engine) UsageSummaryResponse in region {
   res.by_workspace = ws_rows[..ws_n]
 
   // By provider (using first step's provider per run)
-  prov_rows := #alloc([]UsageBucket, 32)
+  prov_rows := #alloc_many(UsageBucket, 32)
   prov_n: usize = 0
   p_pr := sq_prepare(
     eng.db,

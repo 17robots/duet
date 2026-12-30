@@ -51,7 +51,7 @@ fn run_browser_script(extra_args: []str, duet_port: u16) str in region {
     eff_port = 4321
   }
   base_env := inherit_environment()
-  env := #alloc([]str, base_env.len + 1)
+  env := #alloc_many(str, base_env.len + 1)
   ec: usize = 0
   for e in base_env {
     if !strings.starts_with(e, "DUET_PORT=") {

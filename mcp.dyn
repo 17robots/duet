@@ -6,6 +6,7 @@
 //   - preview_status / preview_open / preview_snapshot / preview_click / preview_fill / preview_evaluate
 //   - schedule_task
 
+use "core/mem"
 use "core/parse"
 use "core/encoding/json"
 use "core/strings"
@@ -195,7 +196,7 @@ fn mcp_wait_prompt_answer(
         continue
       }
       if cur.status == "answered" {
-        in out { return #clone(cur.response_json) }
+        in out { return mem.clone(cur.response_json) }
       }
       if cur.status == "dismissed" { return `{"dismissed":true}` }
     }
@@ -225,7 +226,7 @@ fn write_secret_temp_file(secret_val: str) str in region out {
     dir := secret_temp_dir()
     path := strings.format("{}/tmp-secret-{}-{}.txt", dir, unix_ms(), generate_random_hex(8))
     if !write_private_text(path, strings.format("{}\n", secret_val)) { return "" }
-    in out { return #clone(path) }
+    in out { return mem.clone(path) }
   }
 }
 
@@ -374,7 +375,7 @@ fn mcp_handle_tool_call(
             ro := json.object_get(sr, "run")
             st := json_str(ro, "status")
             if st == "completed" || st == "failed" || st == "cancelled" {
-              in out { return mcp_tool_text_result(#clone(st_body), st == "failed") }
+              in out { return mcp_tool_text_result(mem.clone(st_body), st == "failed") }
             }
           }
           time.sleep(500 * time.Millisecond)
@@ -608,15 +609,16 @@ fn mcp_process_line(base_url: str, run_id: str, raw_line: str) {
   }
 }
 
+const MaxMcpLineBytes: usize = 8 * MiB
+const MaxMcpPendingCap: usize = MaxMcpLineBytes + 4096
+
 fn cmd_mcp_server() i32 in region {
   base_url := trim_trailing_slash(process.environment_or("DUET_URL", "http://127.0.0.1:4321"))
   run_id := process.environment_or("DUET_RUN_ID", "")
 
   // Read raw bytes from stdin fd 0 into a reusable buffer so empty/blank lines (`\n`) never
   // cause premature EOF exit and per-request lines never leak into the long-lived outer region.
-  const MaxMcpLineBytes: usize = 8 * MiB
-  const MaxPendingCap: usize = MaxMcpLineBytes + 4096
-  pending_buf := #alloc([]u8, 4096)
+  pending_buf := #alloc_many(u8, 4096)
   pending_len: usize = 0
   read_buf: [4096]u8
   eof := false
@@ -686,8 +688,8 @@ fn cmd_mcp_server() i32 in region {
       for next_cap < pending_len + rn {
         next_cap *= 2
       }
-      if next_cap > MaxPendingCap { next_cap = MaxPendingCap }
-      next_buf := #alloc([]u8, next_cap)
+      if next_cap > MaxMcpPendingCap { next_cap = MaxMcpPendingCap }
+      next_buf := #alloc_many(u8, next_cap)
       for k in 0..pending_len {
         next_buf[k] = pending_buf[k]
       }

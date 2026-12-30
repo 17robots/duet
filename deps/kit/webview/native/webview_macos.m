@@ -80,10 +80,7 @@ static BOOL is_allowed_origin_url(NSURL *u, NSString *allowedOrigin) {
     NSString *abs = [[u absoluteString] lowercaseString];
     return [abs isEqualToString:@"about:blank"] ||
            [abs hasPrefix:@"about:blank#"] ||
-           [abs hasPrefix:@"about:blank?"] ||
-           [abs isEqualToString:@"about:srcdoc"] ||
-           [abs hasPrefix:@"about:srcdoc#"] ||
-           [abs hasPrefix:@"about:srcdoc?"];
+           [abs hasPrefix:@"about:blank?"];
   }
   if (allowedOrigin.length == 0) return NO;
   if ([scheme isEqualToString:@"blob"]) {
@@ -443,11 +440,6 @@ int kit_webview_macos_run(const KitWebviewNativeConfig *in_cfg) {
 
     [NSApplication sharedApplication];
     [NSApp setActivationPolicy:NSApplicationActivationPolicyRegular];
-    [[NSUserDefaults standardUserDefaults] registerDefaults:@{
-      @"WebContinuousSpellCheckingEnabled": @YES,
-      @"WebGrammarCheckingEnabled": @YES,
-    }];
-    [[NSSpellChecker sharedSpellChecker] setAutomaticallyIdentifiesLanguages:YES];
     setup_main_menu(appTitle);
 
     NSRect frame = NSMakeRect(0, 0, w, h);

@@ -3,6 +3,7 @@
 
 use crypto_core "core/crypto/core"
 use "core/io"
+use "core/mem"
 use "core/parse"
 use "core/slice"
 use "core/encoding/json"
@@ -107,7 +108,7 @@ fn encode_base64(src: str) str in region {
   if src.len == 0 { return "" }
   alpha := "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
   out_len := ((src.len + 2) / 3) * 4
-  buf := #alloc([]u8, out_len)
+  buf := #alloc_many(u8, out_len)
   si: usize = 0
   di: usize = 0
   for si < src.len {
@@ -157,7 +158,7 @@ fn ensure_relay_machine_id(eng: *Engine) str in region {
   if cur.len > 0 { return cur }
   host := read_hostname()
   // Slugify hostname + 4 hex chars
-  slug_buf := #alloc([]u8, host.len + 16)
+  slug_buf := #alloc_many(u8, host.len + 16)
   sl: usize = 0
   for i in 0..host.len {
     if sl >= 18 { break }
@@ -216,7 +217,7 @@ fn load_relay_status(eng: *Engine) RelayStatusResponse in region {
   if err_n > err_tmp.len { err_n = err_tmp.len }
   for i in 0..err_n { err_tmp[i] = rt.err_buf[i] }
   sync.release(&g_relay_rt)
-  err_copy := #clone(strings.from_bytes(err_tmp[..err_n]))
+  err_copy := mem.clone(strings.from_bytes(err_tmp[..err_n]))
 
   return .{
     enabled: enabled,
@@ -719,8 +720,8 @@ fn relay_tunnel_entry(args: *RelayTunnelArgs) {
                     }
                     if job.poll.has_request && is_safe_relay_id(job.poll.req_id, 64) {
                       in job.mem {
-                        job.relay_url = #clone(st.url)
-                        job.machine_id = #clone(st.machine_id)
+                        job.relay_url = mem.clone(st.url)
+                        job.machine_id = mem.clone(st.machine_id)
                       }
                       job.secret_len = copy_fixed(job.secret_buf[..], secret)
                       job.mtok_len = copy_fixed(job.mtok_buf[..], cur_mtok)
@@ -943,8 +944,8 @@ fn relay_api_register(response: *http.Response, request: *const http.Request, ap
       try send_api_error(response, 400, "relay secret must be passed in X-Relay-Secret or Authorization header, not query string")
       return
     }
-    req := json.unmarshal_bytes<RelayRegisterRequest>(request.body) catch {
-      try send_api_error(response, 400, "invalid JSON")
+    req := json.unmarshal_bytes<RelayRegisterRequest>(request.body) catch err {
+      try send_json_parse_error(response, err, "invalid JSON")
       return
     }
     supplied := relay_extract_header_secret(request)
@@ -1016,7 +1017,7 @@ fn relay_api_register(response: *http.Response, request: *const http.Request, ap
     app.machines[si].name_len = copy_fixed(app.machines[si].name[..], mname)
     app.machines[si].last_seen = now
     sync.unlock(&app.lock)
-    issued_token := #clone(strings.from_bytes(issued_buf[..issued_len]))
+    issued_token := mem.clone(strings.from_bytes(issued_buf[..issued_len]))
 
     hdrs: [8]http.Header
     hn := relay_build_headers(request, hdrs[..])
@@ -1051,10 +1052,10 @@ fn relay_api_machines(response: *http.Response, request: *const http.Request, ap
     }
     sync.unlock(&app.lock)
 
-    list := #alloc([]RelayMachineInfo, cnt)
+    list := #alloc_many(RelayMachineInfo, cnt)
     for i in 0..cnt {
-      id_s := #clone(strings.from_bytes(snap[i].id[..snap[i].id_len]))
-      nm_s := #clone(strings.from_bytes(snap[i].name[..snap[i].name_len]))
+      id_s := mem.clone(strings.from_bytes(snap[i].id[..snap[i].id_len]))
+      nm_s := mem.clone(strings.from_bytes(snap[i].name[..snap[i].name_len]))
       online := (now - snap[i].last_seen) < 45000
       list[i] = .{
         id: id_s,
@@ -1135,7 +1136,7 @@ fn relay_api_poll(response: *http.Response, request: *const http.Request, app: *
         }
       }
       if found_idx >= 0 || unix_ms() >= deadline { break }
-      _ = sync.condition_wait_timeout(&app.cond, &app.lock, 2 * time.Second) catch .TimedOut
+      _ = sync.condition_wait_timeout(&app.cond, &app.lock, 2 * time.Second) catch {}
     }
     sync.unlock(&app.lock)
     hdrs: [8]http.Header
@@ -1144,13 +1145,13 @@ fn relay_api_poll(response: *http.Response, request: *const http.Request, app: *
       p := &app.pending[#cast(usize, found_idx)]
       out := RelayPollResponse{
         has_request: true,
-        req_id: #clone(strings.from_bytes(p.req_id[..p.req_id_len])),
-        method: #clone(p.method),
-        path: #clone(p.path),
-        content_type: #clone(p.content_type),
-        auth_header: #clone(p.auth_header),
-        guest_token: #clone(p.guest_token),
-        body_b64: #clone(p.body_b64),
+        req_id: mem.clone(strings.from_bytes(p.req_id[..p.req_id_len])),
+        method: mem.clone(p.method),
+        path: mem.clone(p.path),
+        content_type: mem.clone(p.content_type),
+        auth_header: mem.clone(p.auth_header),
+        guest_token: mem.clone(p.guest_token),
+        body_b64: mem.clone(p.body_b64),
       }
       marshal_ok := true
       body := ""
@@ -1185,8 +1186,8 @@ fn relay_api_respond(response: *http.Response, request: *const http.Request, app
       try send_api_error(response, 400, "relay secret must be passed in X-Relay-Secret or Authorization header, not query string")
       return
     }
-    req := json.unmarshal_bytes<RelayRespondRequest>(request.body) catch {
-      try send_api_error(response, 400, "invalid JSON")
+    req := json.unmarshal_bytes<RelayRespondRequest>(request.body) catch err {
+      try send_json_parse_error(response, err, "invalid JSON")
       return
     }
     hdr_secret := relay_extract_header_secret(request)
@@ -1250,8 +1251,8 @@ fn relay_api_respond(response: *http.Response, request: *const http.Request, app
       p.resp_status = req.status
       #clear(&p.resp_mem)
       in p.resp_mem {
-        p.resp_ct = #clone(req.content_type)
-        p.resp_body_b64 = #clone(req.body_b64)
+        p.resp_ct = mem.clone(req.content_type)
+        p.resp_body_b64 = mem.clone(req.body_b64)
       }
       sync.lock(&app.lock)
       p.done = true
@@ -1373,11 +1374,11 @@ fn relay_proxy_machine_request(
     #clear(&slot.req_mem)
     #clear(&slot.resp_mem)
     in slot.req_mem {
-      slot.method = #clone(request.method)
-      slot.path = #clone(full_sub)
-      slot.content_type = #clone(ct)
-      slot.auth_header = #clone(auth)
-      slot.guest_token = #clone(guest_tok)
+      slot.method = mem.clone(request.method)
+      slot.path = mem.clone(full_sub)
+      slot.content_type = mem.clone(ct)
+      slot.auth_header = mem.clone(auth)
+      slot.guest_token = mem.clone(guest_tok)
       // Encode directly into slot.req_mem so the outer proxy region isn't inflated by ~5.3 MiB
       // while waiting for and decoding the response body.
       slot.body_b64 = encode_base64(http.request_body_str(request))
@@ -1391,11 +1392,11 @@ fn relay_proxy_machine_request(
 
     deadline := unix_ms() + 24000
     for !slot.done && unix_ms() < deadline {
-      _ = sync.condition_wait_timeout(&app.cond, &app.lock, 2 * time.Second) catch .TimedOut
+      _ = sync.condition_wait_timeout(&app.cond, &app.lock, 2 * time.Second) catch {}
     }
     slot.releasing = true
     for slot.polling || slot.responding {
-      _ = sync.condition_wait_timeout(&app.cond, &app.lock, 500 * time.Millisecond) catch .TimedOut
+      _ = sync.condition_wait_timeout(&app.cond, &app.lock, 500 * time.Millisecond) catch {}
     }
     done := slot.done
     sync.unlock(&app.lock)
@@ -1405,8 +1406,8 @@ fn relay_proxy_machine_request(
     rb64: str = ""
     if done {
       st = slot.resp_status
-      rct = #clone(slot.resp_ct)
-      rb64 = #clone(slot.resp_body_b64)
+      rct = mem.clone(slot.resp_ct)
+      rb64 = mem.clone(slot.resp_body_b64)
     }
     slot.method = ""
     slot.path = ""
@@ -1597,9 +1598,13 @@ fn relay_serve_dynamic_http(
     head_res := http.FrameResult{}
     head_ready := false
     for !head_ready {
-      fr := http.frame_request_head(base_storage[..used], base_storage.len) catch {
+      fr := http.frame_request_head(base_storage[..used], base_storage.len) catch err {
         err_resp := http.Response{ output: output, closing: true }
-        send_api_error(&err_resp, 400, "malformed HTTP request") catch {}
+        if err == .TooLarge(_) {
+          send_api_error(&err_resp, 431, "request headers too large") catch {}
+        } else {
+          send_api_error(&err_resp, 400, "malformed HTTP request") catch {}
+        }
         return
       }
       if fr.status == .Ready {
@@ -1673,9 +1678,13 @@ fn relay_serve_dynamic_http(
         }
         used += n
       }
-      framed := http.frame_request_decoding(base_storage[..used], base_storage.len) catch {
+      framed := http.frame_request_decoding(base_storage[..used], base_storage.len) catch err {
         err_resp := http.Response{ output: output, closing: true }
-        send_api_error(&err_resp, 400, "invalid HTTP request") catch {}
+        if err == .TooLarge(_) {
+          send_api_error(&err_resp, 413, "request body too large") catch {}
+        } else {
+          send_api_error(&err_resp, 400, "invalid HTTP request") catch {}
+        }
         return
       }
       if framed.status != .Ready { return }
@@ -1687,10 +1696,14 @@ fn relay_serve_dynamic_http(
         send_api_error(&resp, 429, "too many concurrent connections from this IP") catch {}
         return
       }
-      relay_handle_request(&resp, &req) catch {
+      relay_handle_request(&resp, &req) catch err {
         if !resp.started {
           resp.closing = true
-          send_api_error(&resp, 500, "internal server error") catch {}
+          if err == .Capacity {
+            send_api_error(&resp, 413, "request payload too large") catch {}
+          } else {
+            send_api_error(&resp, 500, "internal server error") catch {}
+          }
         }
         return
       }
@@ -1720,7 +1733,7 @@ fn relay_serve_dynamic_http(
 
       if !head_res.chunked {
         // Content-Length is known: fallibly allocate exact buffer and read remaining bytes in O(N).
-        big_buf = #try_alloc([]u8, needed) catch {
+        big_buf = #try_alloc_many(u8, needed) catch {
           err_resp := http.Response{ output: output, closing: true }
           send_api_error(&err_resp, 413, "request body exceeds memory limit") catch {}
           return
@@ -1749,7 +1762,7 @@ fn relay_serve_dynamic_http(
         cur_cap := big_cap
         if cur_cap < big_used + 8192 { cur_cap = big_used + 8192 }
         if cur_cap > max_req_bytes { cur_cap = max_req_bytes }
-        big_buf = #try_alloc([]u8, cur_cap) catch {
+        big_buf = #try_alloc_many(u8, cur_cap) catch {
           err_resp := http.Response{ output: output, closing: true }
           send_api_error(&err_resp, 413, "request body exceeds memory limit") catch {}
           return
@@ -1777,7 +1790,7 @@ fn relay_serve_dynamic_http(
             next_cap := big_buf.len * 2
             if next_cap < big_used + 16384 { next_cap = big_used + 16384 }
             if next_cap > max_req_bytes { next_cap = max_req_bytes }
-            next_buf := #try_alloc([]u8, next_cap) catch {
+            next_buf := #try_alloc_many(u8, next_cap) catch {
               err_resp := http.Response{ output: output, closing: true }
               send_api_error(&err_resp, 413, "request body exceeds memory limit") catch {}
               return
@@ -1798,9 +1811,13 @@ fn relay_serve_dynamic_http(
         }
       }
 
-      framed_big := http.frame_request_decoding(big_buf[..big_used], max_req_bytes) catch {
+      framed_big := http.frame_request_decoding(big_buf[..big_used], max_req_bytes) catch err {
         err_resp := http.Response{ output: output, closing: true }
-        send_api_error(&err_resp, 413, "request body too large or invalid") catch {}
+        if err == .TooLarge(_) {
+          send_api_error(&err_resp, 413, "request body too large") catch {}
+        } else {
+          send_api_error(&err_resp, 400, "invalid HTTP request") catch {}
+        }
         return
       }
       if framed_big.status != .Ready {
@@ -1818,11 +1835,15 @@ fn relay_serve_dynamic_http(
         return
       }
       handle_ok := true
-      relay_handle_request(&resp, &req) catch {
+      relay_handle_request(&resp, &req) catch err {
         handle_ok = false
         if !resp.started {
           resp.closing = true
-          send_api_error(&resp, 500, "internal server error") catch {}
+          if err == .Capacity {
+            send_api_error(&resp, 413, "request payload too large") catch {}
+          } else {
+            send_api_error(&resp, 500, "internal server error") catch {}
+          }
         }
       }
       keep = handle_ok && req.keep_alive && !resp.closing
@@ -1856,7 +1877,7 @@ fn relay_conn_worker(slot: *RelayConnSlot) {
   socket.send_timeout(conn.descriptor, 35 * time.Second) catch {}
   region conn_mem(label: "relay.conn", limit: 256 * KiB) {
     // Start with 64 KiB per connection and grow on-demand up to 4 MiB only for large requests
-    storage := #alloc([]u8, 64 * KiB)
+    storage := #alloc_many(u8, 64 * KiB)
     relay_serve_dynamic_http(
       &conn,
       storage,
@@ -1872,7 +1893,7 @@ fn run_relay_server(host: str, port: u16, secret: str, web_dir: str) !io.IoErr i
     fail .InvalidInput
   }
   init_relay_globals()
-  asset_storage := #alloc([]http.Asset, MaxStaticAssets)
+  asset_storage := #alloc_many(http.Asset, MaxStaticAssets)
   assets := http.Assets{}
   has_assets := false
   if web_dir.len > 0 && fs.exists(web_dir) {

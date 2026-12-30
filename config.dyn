@@ -2,6 +2,7 @@
 
 use "core/io"
 use "core/encoding/json"
+use "core/mem"
 use "core/strings"
 use "std/console"
 use "std/fs"
@@ -44,17 +45,17 @@ fn resolve_dcf_file(file_path: str, schema_path: str) DcfResolveResult in region
         msg = "dcf validation failed"
       }
       in out {
-        return .{ ok: false, error: #clone(msg) }
+        return .{ ok: false, error: mem.clone(msg) }
       }
     }
     in out {
-      return .{ ok: true, json_text: #clone(cap.output) }
+      return .{ ok: true, json_text: mem.clone(cap.output) }
     }
   }
 }
 
 fn default_builtin_config() DuetConfig in region {
-  provs := #alloc([]ProviderConfig, 8)
+  provs := #alloc_many(ProviderConfig, 8)
   provs[0] = .{ id: "claude", label: "Claude Code", kind: "claude-cli", command: "claude" }
   provs[1] = .{ id: "codex", label: "Codex CLI", kind: "codex-cli", command: "codex" }
   provs[2] = .{ id: "gemini", label: "Gemini CLI", kind: "gemini-cli", command: "gemini" }
@@ -69,14 +70,7 @@ fn default_builtin_config() DuetConfig in region {
     model: "qwen2.5-coder:latest",
   }
   provs[7] = .{ id: "mock", label: "Mock Simulator", kind: "mock" }
-  return .{
-    default_provider: "auto",
-    port: 4321,
-    database: ".duet/duet.sqlite3",
-    workflows_dir: "workflows",
-    stall_warn_secs: 60,
-    providers: provs,
-  }
+  return .{ providers: provs }
 }
 
 fn load_config_with_fallback(
@@ -116,10 +110,10 @@ fn validate_workflow_needs(wf: *const WorkflowDef) str in region {
   n := wf.steps.len
   if n == 0 { return "" }
   // 0 = unvisited, 1 = visiting (on active DFS stack), 2 = visited (acyclic)
-  state := #alloc([]u8, n)
+  state := #alloc_many(u8, n)
   for i in 0..n { state[i] = 0 }
-  stack_node := #alloc([]usize, n)
-  stack_need := #alloc([]usize, n)
+  stack_node := #alloc_many(usize, n)
+  stack_need := #alloc_many(usize, n)
 
   for start in 0..n {
     if state[start] != 0 { continue }
@@ -171,10 +165,10 @@ fn validate_workflow_needs(wf: *const WorkflowDef) str in region {
 
 fn load_workflow_file(file_path: str, schema_path: str) WorkflowFileInfo in region {
   resolved := resolve_dcf_file(file_path, schema_path)
-  if !resolved.ok { return .{ file: #clone(file_path), valid: false, error: resolved.error } }
+  if !resolved.ok { return .{ file: mem.clone(file_path), valid: false, error: resolved.error } }
   wf := json.unmarshal<WorkflowDef>(resolved.json_text) catch {
     return .{
-      file: #clone(file_path),
+      file: mem.clone(file_path),
       valid: false,
       error: "failed to decode resolved DCF JSON into WorkflowDef",
     }
@@ -182,13 +176,13 @@ fn load_workflow_file(file_path: str, schema_path: str) WorkflowFileInfo in regi
   dep_err := validate_workflow_needs(&wf)
   if dep_err.len > 0 {
     return .{
-      file: #clone(file_path),
+      file: mem.clone(file_path),
       valid: false,
       error: dep_err,
       workflow: wf,
     }
   }
-  return .{ file: #clone(file_path), valid: true, workflow: wf }
+  return .{ file: mem.clone(file_path), valid: true, workflow: wf }
 }
 
 fn validate_workflow_source(source: str, schema_path: str) ValidateWorkflowResponse in region {
@@ -211,7 +205,7 @@ fn validate_workflow_source(source: str, schema_path: str) ValidateWorkflowRespo
 fn sanitize_workflow_slug(raw: str) str in region {
   trimmed := strings.trim(raw)
   if trimmed.len == 0 { return "" }
-  buf := #alloc([]u8, trimmed.len)
+  buf := #alloc_many(u8, trimmed.len)
   n: usize = 0
   for i in 0..trimmed.len {
     ch := trimmed[i]
@@ -295,7 +289,7 @@ fn list_workflows(dir_path: str, schema_path: str) []WorkflowFileInfo in region 
     empty: []WorkflowFileInfo
     return empty
   }
-  result := #alloc([]WorkflowFileInfo, count)
+  result := #alloc_many(WorkflowFileInfo, count)
   idx: usize = 0
   for entry in entries {
     if strings.ends_with(entry.name, ".dcf") && !strings.ends_with(entry.name, ".schema.dcf") {
@@ -616,7 +610,7 @@ fn provider_login_cmd(kind: str, bin_path: str, cmd_in: str) str in region {
 }
 
 fn detect_providers(cfg: *const DuetConfig) []ProviderStatus in region out_reg {
-  out := #alloc([]ProviderStatus, cfg.providers.len)
+  out := #alloc_many(ProviderStatus, cfg.providers.len)
   for item, i in cfg.providers {
     region scratch {
       available := false
@@ -693,9 +687,9 @@ fn detect_providers(cfg: *const DuetConfig) []ProviderStatus in region out_reg {
           endpoint: item.endpoint,
           api_key_env: item.api_key_env,
           available: available,
-          detail: #clone(detail),
-          auth_status: #clone(auth_status),
-          login_cmd: #clone(login_cmd),
+          detail: mem.clone(detail),
+          auth_status: mem.clone(auth_status),
+          login_cmd: mem.clone(login_cmd),
         }
       }
     }

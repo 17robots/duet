@@ -406,7 +406,7 @@ fn sync_antigravity_live_thoughts(
     }
     delta_cap: usize = file_size - st.transcript_offset
     if delta_cap > 4 * MiB { delta_cap = 4 * MiB }
-    raw_buf := #alloc([]u8, delta_cap)
+    raw_buf := #alloc_many(u8, delta_cap)
     got: usize = 0
     for got < delta_cap {
       rn := fs.read(&f, raw_buf[got..]) catch { break }
@@ -929,7 +929,7 @@ fn inherit_environment() []str in region {
       }
     }
     if count > 0 {
-      env := #alloc([]str, count)
+      env := #alloc_many(str, count)
       idx: usize = 0
       s: usize = 0
       for i in 0..raw.len {
@@ -946,7 +946,7 @@ fn inherit_environment() []str in region {
     }
   }
   keys: [8]str = ["PATH", "HOME", "USER", "SHELL", "TERM", "ANTHROPIC_API_KEY", "OPENAI_API_KEY", "GEMINI_API_KEY"]
-  out := #alloc([]str, keys.len)
+  out := #alloc_many(str, keys.len)
   n: usize = 0
   for k in keys {
     val := process.environment_or(k, "")
@@ -1244,7 +1244,7 @@ fn should_use_systemd_agent_scope() bool {
 fn build_systemd_scope_argv_for_slice(slice_arg: str, exe: str, argv: []str) []str in region {
   tail_len: usize = 0
   if argv.len > 1 { tail_len = argv.len - 1 }
-  out := #alloc([]str, 8 + tail_len)
+  out := #alloc_many(str, 8 + tail_len)
   out[0] = SystemdRunPath
   out[1] = "--user"
   out[2] = "--scope"
@@ -1278,7 +1278,7 @@ fn run_streaming_process_with_perm(
     return .{ ok: false, error: strings.format("open_pipe failed: {}", err) }
   }
   env_base := inherit_environment()
-  env := #alloc([]str, env_base.len + 5)
+  env := #alloc_many(str, env_base.len + 5)
   for e, i in env_base { env[i] = e }
   eff_pol := perm_policy
   if eff_pol.len == 0 { eff_pol = "accept_edits" }
@@ -1596,7 +1596,7 @@ fn apply_repo_perm_override(perm: ResolvedProviderPerm, cwd: str, thread_mode: s
 fn hook_cfg_gate_enter(eng: *Engine) {
   sync.lock(&eng.hook_cfg_lock)
   for eng.hook_cfg_busy {
-    _ = sync.condition_wait_timeout(&eng.hook_cfg_cond, &eng.hook_cfg_lock, 100 * time.Millisecond) catch .TimedOut
+    _ = sync.condition_wait_timeout(&eng.hook_cfg_cond, &eng.hook_cfg_lock, 100 * time.Millisecond) catch {}
   }
   eng.hook_cfg_busy = true
   sync.unlock(&eng.hook_cfg_lock)

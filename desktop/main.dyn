@@ -436,7 +436,7 @@ fn forwarded_environment() []str in region {
         }
       }
       if count > 0 {
-        out := #alloc([]str, count)
+        out := #alloc_many(str, count)
         idx: usize = 0
         start = 0
         for i in 0..(raw.len + 1) {
@@ -454,7 +454,7 @@ fn forwarded_environment() []str in region {
     }
   }
 
-  out := #alloc([]str, ForwardedEnvNames.len)
+  out := #alloc_many(str, ForwardedEnvNames.len)
   n: usize = 0
   for name in ForwardedEnvNames {
     value := process.environment(name) catch { continue }
@@ -544,7 +544,7 @@ fn start_local_server(
     15000,
   ) catch err {
     process.terminate_tree(child) catch {}
-    _ = process.wait(child, false) catch .{}
+    _ = process.wait(child, false) catch {}
     process.close(child)
     region {
       tail := read_log_tail(log_path, 400)
@@ -572,7 +572,7 @@ fn stop_local_server(server: *LocalServer) {
   if !server.running { return }
   server.running = false
   process.terminate_tree(server.child) catch {}
-  _ = process.wait(server.child, false) catch .{}
+  _ = process.wait(server.child, false) catch {}
   process.close(server.child)
 }
 

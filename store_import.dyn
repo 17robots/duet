@@ -1,6 +1,7 @@
 // Import deduplication and incremental step/activity synchronization helpers.
 
 use "core/io"
+use "core/mem"
 use "core/strings"
 use "std/sync"
 use "vendor/sqlite"
@@ -173,7 +174,7 @@ fn get_compact_child_steps_db(eng: *Engine, run_id: str) []StepRecord in region 
     return empty
   }
   empty_needs: []str
-  out := #alloc([]StepRecord, 1)
+  out := #alloc_many(StepRecord, 1)
   out[0] = .{
     run_id: run_id,
     step_id: sq_text(&stmt, 0),
@@ -213,7 +214,7 @@ fn get_latest_child_activity_db(eng: *Engine, run_id: str) []EventRecord in regi
     empty: []EventRecord
     return empty
   }
-  out := #alloc([]EventRecord, 1)
+  out := #alloc_many(EventRecord, 1)
   out[0] = read_event_row(&stmt)
   out[0].text = clip_utf8_preview(out[0].text, 220)
   return out
@@ -355,7 +356,7 @@ fn insert_imported_run_db(
             abort_event_id_batch(eng)
           }
         }
-        pushed_ids := #alloc([]i64, activities.len)
+        pushed_ids := #alloc_many(i64, activities.len)
         pushed_count: usize = 0
         for ev in activities {
           ev_id := base_ev_id + #cast(i64, pushed_count + 1)
@@ -419,7 +420,7 @@ fn list_active_imported_runs_db(eng: *Engine, max_count: usize) []SyncCandidateR
     return empty
   }
   defer sqlite.done(&stmt)
-  out := #alloc([]SyncCandidateRun, cap)
+  out := #alloc_many(SyncCandidateRun, cap)
   cnt: usize = 0
   for (sqlite.next(&stmt) catch false) && cnt < cap {
     out[cnt] = .{
@@ -492,7 +493,7 @@ fn replace_imported_steps_db(
             finished_at: sqlite.integer(&stmt_os, 10),
             seq: sqlite.integer(&stmt_os, 11),
           }
-          old_step_idx[rec.step_id] = old_steps_list.len
+          #set(&old_step_idx, rec.step_id, old_steps_list.len)
           #push(&old_steps_list, rec)
         }
         sqlite.done(&stmt_os)
@@ -504,7 +505,7 @@ fn replace_imported_steps_db(
     new_step_ids: map[str]bool
     #reserve(&new_step_ids, steps.len)
     for ns in steps {
-      new_step_ids[ns.step_id] = true
+      #set(&new_step_ids, ns.step_id, true)
     }
 
     // Delete any removed step-% rows (hoisted cached statement, acquired only if needed)
@@ -556,9 +557,9 @@ fn replace_imported_steps_db(
 
     ins_ok := true
     for step in steps {
-      oi := old_step_idx[step.step_id] catch old_steps.len
-      if oi < old_steps.len {
-        os := old_steps[oi]
+      oip := #get(&old_step_idx, step.step_id) catch nil
+      if oip != nil {
+        os := old_steps[oip.*]
         if os.title == step.title &&
           os.kind == step.kind &&
           os.provider == step.provider &&
@@ -647,7 +648,7 @@ fn replace_imported_steps_db(
           k_static := intern_event_kind(#cast(str, k_raw))
           k_str := k_static
           if !(k_static.len > 0) {
-            k_str = #clone(#cast(str, k_raw))
+            k_str = mem.clone(#cast(str, k_raw))
           }
           #push(&old_evs_list, .{
             id: sqlite.integer(&stmt_oe, 0),
@@ -670,11 +671,11 @@ fn replace_imported_steps_db(
     best_shift: usize = 0
     best_matched: usize = 0
     if old_evs.len > 0 && activities.len > 0 {
-      old_hashes := #alloc([]u64, old_evs.len)
+      old_hashes := #alloc_many(u64, old_evs.len)
       for i in 0..old_evs.len {
         old_hashes[i] = event_match_fingerprint(old_evs[i].step_id, old_evs[i].kind, old_evs[i].text)
       }
-      new_hashes := #alloc([]u64, activities.len)
+      new_hashes := #alloc_many(u64, activities.len)
       for i in 0..activities.len {
         new_hashes[i] = event_match_fingerprint(activities[i].step_id, activities[i].kind, activities[i].text)
       }
@@ -775,7 +776,7 @@ fn replace_imported_steps_db(
     }
     if best_matched < activities.len {
       need_cnt := activities.len - best_matched
-      pushed_ids = #alloc([]i64, need_cnt)
+      pushed_ids = #alloc_many(i64, need_cnt)
       acq_ev_ins := eng_stmt_acquire(
         eng,
         StmtEmitInsert,

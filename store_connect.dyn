@@ -93,7 +93,7 @@ fn sha256_hex(input: str) str in region {
   pad_extra: usize = 0
   if rem != 0 { pad_extra = 64 - rem }
   pad_len := input.len + 9 + pad_extra
-  msg := #alloc([]u8, pad_len)
+  msg := #alloc_many(u8, pad_len)
   for i in 0..input.len { msg[i] = input[i] }
   msg[input.len] = 0x80
   bit_len: u64 = #cast(u64, input.len) * 8
@@ -150,7 +150,7 @@ fn sha256_hex(input: str) str in region {
   }
 
   hex := "0123456789abcdef"
-  out := #alloc([]u8, 64)
+  out := #alloc_many(u8, 64)
   for i in 0..8 {
     v := h[i]
     for j in 0..8 {

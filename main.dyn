@@ -7,6 +7,7 @@
 //   duet workflows [--config duet.dcf]
 //   duet help
 
+use "core/mem"
 use "core/parse"
 use "core/encoding/json"
 use "core/strings"
@@ -272,11 +273,11 @@ fn expand_tilde_path(raw: str) str in region {
   if t == "~" || strings.starts_with(t, "~/") {
     home := cli_trimmed_slashes(process.environment_or("HOME", ""))
     if home.len > 0 {
-      if t.len == 1 { return #clone(home) }
+      if t.len == 1 { return mem.clone(home) }
       return strings.format("{}{}", home, t[1..])
     }
   }
-  return #clone(t)
+  return mem.clone(t)
 }
 
 fn is_existing_dir_path(raw: str) bool in region {
@@ -851,7 +852,7 @@ fn cmd_ask(args: []str) i32 in region out {
 }
 
 fn hook_to_lower(s: str) str in region {
-  out := #alloc([]u8, s.len)
+  out := #alloc_many(u8, s.len)
   for b, i in s {
     if b >= 'A' && b <= 'Z' { out[i] = b + 32 } else { out[i] = b }
   }
@@ -2096,7 +2097,7 @@ fn build_doctor_report(cwd: str) DoctorReport in region {
   ]
   agent_bins: [7]str = ["claude", "codex", "gemini", "agy", "opencode", "pi", "ollama"]
 
-  agents := #alloc([]DoctorAgentEntry, 7)
+  agents := #alloc_many(DoctorAgentEntry, 7)
   ready_agents: i64 = 0
   for i in 0..7 {
     id := agent_ids[i]
@@ -2132,7 +2133,7 @@ fn build_doctor_report(cwd: str) DoctorReport in region {
     ready_agents += 1
   }
 
-  tools := #alloc([]DoctorToolEntry, 6)
+  tools := #alloc_many(DoctorToolEntry, 6)
   git_bin := discover_binary("git")
   git_detail := "install git"
   if git_bin.len > 0 { git_detail = "ready" }
@@ -2303,7 +2304,7 @@ fn doctor_check_port(port: u16) kit.DoctorCheck in region {
 
 fn build_kit_doctor_checks(report: *const DoctorReport, port: u16) []kit.DoctorCheck in region {
   // 1 summary + 7 agents + 5 tools (git, jj, dcf, gh, pty) + db + port + project = 16 checks
-  checks := #alloc([]kit.DoctorCheck, 16)
+  checks := #alloc_many(kit.DoctorCheck, 16)
   idx: usize = 0
 
   ready_names := strings.make_builder(128)
@@ -2709,7 +2710,7 @@ fn main() i32 {
       if !web_explicit {
         resolved_web := cli_resolve_web_dir(argv0, runtime_home)
         if resolved_web.len > 0 {
-          in app { web_dir = #clone(resolved_web) }
+          in app { web_dir = mem.clone(resolved_web) }
         }
       }
     }

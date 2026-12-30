@@ -1,5 +1,6 @@
 use test_bin "core/encoding/binary"
 use "core/hash"
+use "core/mem"
 use "core/strings"
 use "core/encoding/json"
 use "std/sync"
@@ -475,7 +476,7 @@ fn test_race_webhooks_knowledge_analytics() {
       prompt: "analytics test",
       provider: "mock",
       cwd: ".",
-    }, false) catch ""
+    }, false) catch {}
     an := get_analytics_db(eng)
     testing.expect(an.total_runs >= 1, "analytics should report created runs")
     testing.expect(an.by_provider.len >= 1, "analytics should report per-provider metrics")
@@ -590,7 +591,7 @@ fn test_incremental_sync_and_compact_subagents() {
       updated_at: 1000,
       external_ref: "t3code:parent-1",
     }
-    steps1 := #alloc([]StepRecord, 2)
+    steps1 := #alloc_many(StepRecord, 2)
     steps1[0] = .{
       run_id: parent_id, step_id: "step-1", title: "Agent", kind: "agent",
       provider: "claude", model: "sonnet", needs: empty_needs, prompt: "p1",
@@ -601,7 +602,7 @@ fn test_incremental_sync_and_compact_subagents() {
       provider: "claude", model: "sonnet", needs: empty_needs, prompt: "p2",
       status: "running", output: "partial", started_at: 1200, finished_at: 0, seq: 2,
     }
-    acts1 := #alloc([]EventRecord, 3)
+    acts1 := #alloc_many(EventRecord, 3)
     acts1[0] = .{ run_id: parent_id, step_id: "step-1", kind: "thought", text: "t0", ts: 1010 }
     acts1[1] = .{ run_id: parent_id, step_id: "step-2", kind: "tool", text: "Read foo", ts: 1210 }
     acts1[2] = .{ run_id: parent_id, step_id: "step-2", kind: "command", text: "ls", ts: 1220 }
@@ -622,11 +623,11 @@ fn test_incremental_sync_and_compact_subagents() {
     ev_id_before := eng.last_event_id
 
     // Append 1 new activity and update step-2 output: prefix events 0..2 MUST keep exact same SQLite IDs!
-    steps2 := #alloc([]StepRecord, 2)
+    steps2 := #alloc_many(StepRecord, 2)
     steps2[0] = steps1[0]
     steps2[1] = steps1[1]
     steps2[1].output = "partial + more"
-    acts2 := #alloc([]EventRecord, 4)
+    acts2 := #alloc_many(EventRecord, 4)
     acts2[0] = acts1[0]
     acts2[1] = acts1[1]
     acts2[2] = acts1[2]
@@ -648,7 +649,7 @@ fn test_incremental_sync_and_compact_subagents() {
     // must delete only the 1 dropped front row and insert only 1 new row, keeping middle IDs identical!
     id3 := after_evs[3].id
     ev_id_before_slide := eng.last_event_id
-    acts3 := #alloc([]EventRecord, 4)
+    acts3 := #alloc_many(EventRecord, 4)
     acts3[0] = acts2[1]
     acts3[1] = acts2[2]
     acts3[2] = acts2[3]
@@ -663,14 +664,14 @@ fn test_incremental_sync_and_compact_subagents() {
     testing.expect(eng.last_event_id == ev_id_before_slide + 1, "sliding window shift should allocate only 1 new event ID")
 
     // Verify build_run_detail returns compact summary for completed subagent and full events for running subagent
-    long_out := #alloc([]u8, 1200)
+    long_out := #alloc_many(u8, 1200)
     for j in 0..1200 { long_out[j] = 'a' }
     done_sub := RunRecord{
       id: "run-sub-done", workspace: "duet", workflow_name: "import", title: "Done Sub",
       prompt: "Check perf", status: "completed", cwd: ".", parent_run_id: parent_id,
       thread_kind: "subagent", role: "Auditor", created_at: 1050, updated_at: 1150, finished_at: 1150,
     }
-    done_steps := #alloc([]StepRecord, 2)
+    done_steps := #alloc_many(StepRecord, 2)
     done_steps[0] = .{
       run_id: done_sub.id, step_id: "step-1", title: "Subagent", kind: "agent",
       provider: "claude", model: "sonnet", needs: empty_needs, prompt: "Check perf",
@@ -681,7 +682,7 @@ fn test_incremental_sync_and_compact_subagents() {
       provider: "claude", model: "sonnet", needs: empty_needs, prompt: "more",
       status: "completed", output: strings.from_bytes(long_out), started_at: 1100, finished_at: 1150, seq: 2,
     }
-    done_acts := #alloc([]EventRecord, 5)
+    done_acts := #alloc_many(EventRecord, 5)
     for j in 0..5 {
       done_acts[j] = .{ run_id: done_sub.id, step_id: "step-1", kind: "tool", text: "Read file", ts: 1060 + #cast(i64, j) }
     }
@@ -698,7 +699,7 @@ fn test_incremental_sync_and_compact_subagents() {
     testing.expect(detail.children[0].events.len == 0, "completed child with output should omit full historical events")
 
     // Verify T3 synced prompts upsert idempotently and transition pending -> answered without touching native prompts
-    t3_prms := #alloc([]RunPromptRecord, 1)
+    t3_prms := #alloc_many(RunPromptRecord, 1)
     t3_prms[0] = .{
       id: "t3prm_deadbeef",
       run_id: parent_id,
@@ -1222,7 +1223,7 @@ fn test_terminal_utf8_sanitize_and_delta_read() {
     }
     defer close_engine(eng)
 
-    test_ring := #alloc([]u8, TermRingSize)
+    test_ring := #alloc_many(u8, TermRingSize)
     sync.lock(&eng.term_lock)
     slot := &eng.terminals[0]
     slot.active = true
@@ -1486,14 +1487,14 @@ fn relay_handoff_test_worker(ctx: *RelayHandoffWorkerCtx) {
           }
         }
         if found_idx < 0 {
-          _ = sync.condition_wait_timeout(&app.cond, &app.lock, 500 * time.Millisecond) catch .TimedOut
+          _ = sync.condition_wait_timeout(&app.cond, &app.lock, 500 * time.Millisecond) catch {}
         }
       }
       p := &app.pending[#cast(usize, found_idx)]
       sync.unlock(&app.lock)
 
-      req_id := #clone(strings.from_bytes(p.req_id[..p.req_id_len]))
-      body_b64 := #clone(p.body_b64)
+      req_id := mem.clone(strings.from_bytes(p.req_id[..p.req_id_len]))
+      body_b64 := mem.clone(p.body_b64)
 
       sync.lock(&app.lock)
       p.polling = false
@@ -1518,8 +1519,8 @@ fn relay_handoff_test_worker(ctx: *RelayHandoffWorkerCtx) {
         q.resp_status = 200
         #clear(&q.resp_mem)
         in q.resp_mem {
-          q.resp_ct = #clone("application/json")
-          q.resp_body_b64 = #clone(body_b64)
+          q.resp_ct = mem.clone("application/json")
+          q.resp_body_b64 = mem.clone(body_b64)
         }
         sync.lock(&app.lock)
         q.done = true
@@ -1585,11 +1586,11 @@ fn test_relay_concurrent_slot_handoff_and_issue_parsers() {
         #clear(&slot.req_mem)
         #clear(&slot.resp_mem)
         in slot.req_mem {
-          slot.method = #clone("POST")
-          slot.path = #clone("/api/test")
-          slot.content_type = #clone("application/json")
-          slot.auth_header = #clone("")
-          slot.body_b64 = #clone(big_b64)
+          slot.method = mem.clone("POST")
+          slot.path = mem.clone("/api/test")
+          slot.content_type = mem.clone("application/json")
+          slot.auth_header = mem.clone("")
+          slot.body_b64 = mem.clone(big_b64)
         }
 
         sync.lock(&app.lock)
@@ -1599,18 +1600,18 @@ fn test_relay_concurrent_slot_handoff_and_issue_parsers() {
         sync.condition_broadcast(&app.cond)
 
         for !slot.done {
-          _ = sync.condition_wait_timeout(&app.cond, &app.lock, 500 * time.Millisecond) catch .TimedOut
+          _ = sync.condition_wait_timeout(&app.cond, &app.lock, 500 * time.Millisecond) catch {}
         }
         slot.releasing = true
         for slot.polling || slot.responding {
-          _ = sync.condition_wait_timeout(&app.cond, &app.lock, 500 * time.Millisecond) catch .TimedOut
+          _ = sync.condition_wait_timeout(&app.cond, &app.lock, 500 * time.Millisecond) catch {}
         }
         done := slot.done
         sync.unlock(&app.lock)
 
         testing.expect(done, "relay slot should complete")
-        rct := #clone(slot.resp_ct)
-        rb64 := #clone(slot.resp_body_b64)
+        rct := mem.clone(slot.resp_ct)
+        rb64 := mem.clone(slot.resp_body_b64)
         slot.method = ""
         slot.path = ""
         slot.content_type = ""
@@ -1696,7 +1697,7 @@ fn test_orphan_running_reconcile_and_etag_status_change() {
     old_ts := now - 60_000
     empty_needs: []str
 
-    orphan_steps := #alloc([]StepRecord, 1)
+    orphan_steps := #alloc_many(StepRecord, 1)
     orphan_steps[0] = .{
       run_id: "run-orphan-1",
       step_id: "step-1",
@@ -1724,7 +1725,7 @@ fn test_orphan_running_reconcile_and_etag_status_change() {
       return
     }
 
-    fresh_steps := #alloc([]StepRecord, 1)
+    fresh_steps := #alloc_many(StepRecord, 1)
     fresh_steps[0] = .{
       run_id: "run-fresh-1",
       step_id: "step-1",
@@ -2213,7 +2214,7 @@ fn run_cors_split_case(chunks: []const str, origin: str) str in region {
     io.write(cw, c) catch {}
   }
   flush_cors_state(&st, inner)
-  return #clone(strings.from_bytes(sink.buf[..sink.len]))
+  return mem.clone(strings.from_bytes(sink.buf[..sink.len]))
 }
 
 fn test_security_and_static_pipeline_hardening() {
@@ -2346,7 +2347,7 @@ fn test_backend_group_b_audit_fixes() {
     if ln_bin.len > 0 {
       esc_link := strings.format("{}/escape_dir", sym_root)
       ln_argv: [4]str = [ln_bin, "-s", "/etc", esc_link]
-      _ = run_lab_cmd(ln_bin, ln_argv[..], ".") catch .{}
+      _ = run_lab_cmd(ln_bin, ln_argv[..], ".") catch {}
       dangling_target := strings.format("{}/nonexistent-plan-file.md", esc_link)
       canon_dangling := canonical_parent_path(dangling_target)
       canon_etc := canonical_path("/etc")
@@ -3298,9 +3299,9 @@ fn build_stored_zip_fixture(entries: []const TestZipSpec) []u8 in region {
     cd_total += 46 + e.name.len
   }
   total := local_total + cd_total + 22
-  buf := #alloc([]u8, total)
-  offsets := #alloc([]u32, entries.len)
-  crcs := #alloc([]u32, entries.len)
+  buf := #alloc_many(u8, total)
+  offsets := #alloc_many(u32, entries.len)
+  crcs := #alloc_many(u32, entries.len)
 
   pos: usize = 0
   for e, i in entries {
@@ -4147,7 +4148,7 @@ fn test_has_pending_or_running_steps_large_output() {
     }
     defer close_engine(eng)
 
-    big_buf := #alloc([]u8, 256 * KiB)
+    big_buf := #alloc_many(u8, 256 * KiB)
     for i in 0..big_buf.len {
       big_buf[i] = 'a'
     }
@@ -4232,7 +4233,7 @@ fn test_codebase_audit_fixes() {
     if ln_bin.len > 0 {
       link_path := strings.format("{}/my_link", tmp_dir)
       ln_argv: [4]str = [ln_bin, "-s", real_dir, link_path]
-      _ = run_lab_cmd(ln_bin, ln_argv[..], ".") catch (.{})
+      _ = run_lab_cmd(ln_bin, ln_argv[..], ".") catch {}
       link_target := gpi_safe_file_op_link_target(tmp_dir, "my_link")
       testing.expect(strings.ends_with(link_target, "/my_link"), "link target must point to symlink leaf, not dereferenced real_dir")
     }
@@ -4342,7 +4343,7 @@ fn test_second_pass_security_and_regression_fixes() {
     if ln_bin.len > 0 {
       alias_link := strings.format("{}/alias.txt", tmp_dir)
       ln_argv: [4]str = [ln_bin, "-s", real_file, alias_link]
-      _ = run_lab_cmd(ln_bin, ln_argv[..], ".") catch (.{})
+      _ = run_lab_cmd(ln_bin, ln_argv[..], ".") catch {}
       testing.expect(gpi_safe_file_op_rename_dest(tmp_dir, "alias.txt").len == 0, "rename dest must reject existing symlink leaf")
       testing.expect(strings.ends_with(gpi_safe_file_op_rename_dest(tmp_dir, "fresh.txt"), "/fresh.txt"), "rename dest allows normal new filename")
     }
@@ -4413,7 +4414,7 @@ fn test_preview92_root_and_hook_paths() {
     if ln_bin.len > 0 {
       in_link := strings.format("{}/alias.txt", tmp_dir)
       ln1: [4]str = [ln_bin, "-s", "hello.txt", in_link]
-      _ = run_lab_cmd(ln_bin, ln1[..], ".") catch (.{})
+      _ = run_lab_cmd(ln_bin, ln1[..], ".") catch {}
       res2 := read_project_file(tmp_dir, "alias.txt") catch {
         testing.expect(false, "read_project_file should allow intra-workspace symlink")
         return
@@ -4422,7 +4423,7 @@ fn test_preview92_root_and_hook_paths() {
 
       out_link := strings.format("{}/escape.txt", tmp_dir)
       ln2: [4]str = [ln_bin, "-s", "/etc/hosts", out_link]
-      _ = run_lab_cmd(ln_bin, ln2[..], ".") catch (.{})
+      _ = run_lab_cmd(ln_bin, ln2[..], ".") catch {}
       escaped := true
       for {
         _ = read_project_file(tmp_dir, "escape.txt") catch {
@@ -4465,14 +4466,14 @@ fn test_preview92_root_and_hook_paths() {
       sym_repo := strings.format("{}/symrepo", tmp_dir)
       fs.make_directory_all(sym_repo) catch {}
       ln3: [4]str = [ln_bin, "-s", outside_cfg, strings.format("{}/.duet.dcf", sym_repo)]
-      _ = run_lab_cmd(ln_bin, ln3[..], ".") catch (.{})
+      _ = run_lab_cmd(ln_bin, ln3[..], ".") catch {}
       rc := load_repo_duet_config(sym_repo)
       testing.expect(!rc.found, "load_repo_duet_config must reject symlinked .duet.dcf")
 
       rm_tree := strings.format("{}/rmtree", tmp_dir)
       fs.make_directory_all(rm_tree) catch {}
       ln4: [4]str = [ln_bin, "-s", outside_dir, strings.format("{}/linkdir", rm_tree)]
-      _ = run_lab_cmd(ln_bin, ln4[..], ".") catch (.{})
+      _ = run_lab_cmd(ln_bin, ln4[..], ".") catch {}
       remove_dir_recursive(rm_tree, 0)
       testing.expect(!fs.exists(rm_tree), "remove_dir_recursive removes target directory")
       testing.expect(fs.exists(outside_keep), "remove_dir_recursive must not follow symlink into outside dir")
@@ -4924,7 +4925,7 @@ fn mock_ollama_once_entry(args: MockOllamaServerArgs) {
   defer net.connection_close(&conn)
   buf: [1024]u8
   r := net.connection_reader(&conn)
-  _ = io.read(r, buf[..]) catch 0
+  _ = io.read(r, buf[..]) catch {}
   w := net.connection_writer(&conn)
   resp := "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 11\r\nConnection: close\r\n\r\n{\"data\":[]}"
   _ = io.write(w, resp) catch {}
@@ -5019,7 +5020,7 @@ fn test_day1_ux_cli_ollama_and_standalone_resilience() {
     }
     testing.expect(test_port > 0, "should bind an ephemeral loopback port for mock Ollama test")
     if test_port > 0 {
-      ollama_provs := #alloc([]ProviderConfig, 3)
+      ollama_provs := #alloc_many(ProviderConfig, 3)
       ollama_provs[0] = .{ id: "missing-cli", label: "Missing", kind: "claude-cli", command: "nonexistent-duet-cli-bin-xyz" }
       ollama_provs[1] = .{
         id: "ollama",
@@ -5084,7 +5085,7 @@ fn test_wave4c_doctor_auto_and_stall() {
     builtin_cfg := default_builtin_config()
     testing.expect(builtin_cfg.default_provider == "auto", "default_builtin_config must use default_provider='auto'")
     testing.expect(builtin_cfg.stall_warn_secs == 60, "default stall_warn_secs should be 60")
-    auto_provs := #alloc([]ProviderConfig, 2)
+    auto_provs := #alloc_many(ProviderConfig, 2)
     auto_provs[0] = .{ id: "missing-cli", label: "Missing", kind: "claude-cli", command: "nonexistent-duet-cli-bin-xyz" }
     auto_provs[1] = .{ id: "mock", label: "Mock", kind: "mock" }
     auto_cfg := DuetConfig{

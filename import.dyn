@@ -4,6 +4,7 @@
 
 use "core/bytes"
 use "core/io"
+use "core/mem"
 use "core/parse"
 use "core/encoding/json"
 use "core/strings"
@@ -160,7 +161,7 @@ fn fnv1a64_hex(data: str) str in region {
     h = fnv_mix_u64(h, data[i])
   }
   hex_chars := "0123456789abcdef"
-  buf := #alloc([]u8, 16)
+  buf := #alloc_many(u8, 16)
   for j in 0..16 {
     shift := #cast(u64, (15 - j) * 4)
     buf[j] = hex_chars[#cast(usize, (h >> shift) & 15)]
@@ -531,7 +532,7 @@ fn normalize_text_snippet(raw: str, max_len: usize) str in region {
   if s.len == 0 { s = trimmed }
   nl := strings.find_byte(s, '\n') catch s.len
   line := first_nonempty(strings.trim(s[..nl]), s)
-  if line.len <= max_len { return #clone(line) }
+  if line.len <= max_len { return mem.clone(line) }
   cut := max_len
   for cut > max_len / 2 && line[cut] != ' ' { cut -= 1 }
   if cut <= max_len / 2 { cut = max_len }
@@ -592,7 +593,7 @@ fn extract_first_github_pr_url(text: str) str in region {
 }
 
 fn extract_content_text(content: *const json.Value, include_io_types: bool) str in region {
-  if json.is_string(content) { return #clone(content.text) }
+  if json.is_string(content) { return mem.clone(content.text) }
   if !json.is_array(content) { return "" }
   b := strings.make_builder(256)
   next_item := content.first
@@ -632,7 +633,7 @@ fn join_json_string_array(arr: *const json.Value) str in region {
 
 fn turn_acc_new(cap: usize) TurnAcc in region {
   return .{
-    turns: #alloc([]ImportedTurn, cap),
+    turns: #alloc_many(ImportedTurn, cap),
     user: strings.make_builder(256),
     asst: strings.make_builder(256),
   }
@@ -647,8 +648,8 @@ fn turn_acc_flush(acc: *TurnAcc, provider: str, model: str, finish_ts: i64, trim
     a = strings.trim(a)
   }
   acc.turns[acc.count] = .{
-    user_text: #clone(u),
-    assistant_text: #clone(a),
+    user_text: mem.clone(u),
+    assistant_text: mem.clone(a),
     provider: provider,
     model: model,
     started_at: acc.started_at,
@@ -701,9 +702,14 @@ fn build_turn_step_ids(turns: []const ImportedTurn) []str in region {
   #reserve(&ts_counts, turns.len)
   for t, i in turns {
     if t.started_at > 0 {
-      cnt_ptr := #upsert(&ts_counts, t.started_at, 0)
-      dup := cnt_ptr.*
-      cnt_ptr.* += 1
+      dup: usize = 0
+      cnt_ptr := #get(&ts_counts, t.started_at) catch nil
+      if cnt_ptr != nil {
+        dup = cnt_ptr.*
+        cnt_ptr.* += 1
+      } else {
+        #set(&ts_counts, t.started_at, 1)
+      }
       if dup == 0 {
         #push(&out, strings.format("step-t{}", t.started_at))
       } else {
@@ -735,7 +741,7 @@ fn build_steps_from_turns(
   if turns.len > 0 {
     step_cnt = turns.len
   }
-  steps := #alloc([]StepRecord, step_cnt)
+  steps := #alloc_many(StepRecord, step_cnt)
   empty_needs: []str
   if turns.len == 0 {
     st_status := first_nonempty(last_override_status, "completed")
@@ -860,7 +866,7 @@ fn push_import_project(bag: *ScanBag, source: str, raw_name: str, raw_path: str)
   if clean.len == 0 || clean == "." || clean == "/" { return }
   dedup_key := strings.format("{}\n{}", source, clean)
   if dedup_key in bag.proj_seen { return }
-  bag.proj_seen[dedup_key] = true
+  #set(&bag.proj_seen, dedup_key, true)
   name := first_nonempty(strings.trim(raw_name), path_basename(clean))
   exists := fs.exists(clean)
   vcs := ""
@@ -871,8 +877,8 @@ fn push_import_project(bag: *ScanBag, source: str, raw_name: str, raw_path: str)
   }
   #push(&bag.projects, .{
     source: source,
-    name: #clone(name),
-    path: #clone(clean),
+    name: mem.clone(name),
+    path: mem.clone(clean),
     vcs: vcs,
     exists: exists,
   })
@@ -898,14 +904,14 @@ fn push_import_mcp(
   if out.len >= max_items || name.len == 0 || (command.len == 0 && endpoint.len == 0) { return }
   dedup_key := strings.format("{}\n{}", source, name)
   if dedup_key in seen.* { return }
-  seen.*[dedup_key] = true
+  #set(seen, dedup_key, true)
   #push(out, .{
     source: source,
-    name: #clone(name),
-    command: #clone(command),
-    args: #clone(args),
-    endpoint: #clone(endpoint),
-    scope: #clone(first_nonempty(scope, "global")),
+    name: mem.clone(name),
+    command: mem.clone(command),
+    args: mem.clone(args),
+    endpoint: mem.clone(endpoint),
+    scope: mem.clone(first_nonempty(scope, "global")),
     already_imported: has_mcp_connection_name_db(eng, name),
   })
 }
@@ -1041,7 +1047,7 @@ fn parse_t3_resume_session_id(cursor_json: str, fallback_sid: str) str in region
     root := json.parse_borrowed(cursor_json) catch { return fallback_sid }
     if json.is_object(root) {
       res := first_nonempty(first_nonempty(json_str(root, "resume"), json_str(root, "sessionId")), json_str(root, "threadId"))
-      if res.len > 0 { return #clone(res) }
+      if res.len > 0 { return mem.clone(res) }
     }
   }
   return fallback_sid
@@ -1052,7 +1058,7 @@ fn parse_t3_model_name(model_json: str) str in region {
   root := json.parse_borrowed(model_json) catch { return "" }
   if !json.is_object(root) { return "" }
   m := json_str(root, "model")
-  if m.len > 0 { return #clone(m) }
+  if m.len > 0 { return mem.clone(m) }
   return ""
 }
 
@@ -1206,14 +1212,14 @@ fn scan_t3_code(eng: *Engine, bag: *ScanBag) ImportSourceSummary in region out {
       in out {
         push_import_thread(bag, .{
           source: "t3code",
-          external_id: #clone(tid),
-          external_ref: #clone(ext_ref),
-          title: #clone(title),
-          cwd: #clone(cwd),
-          project_name: #clone(pname),
-          provider: #clone(mapped_prov),
-          model: #clone(model),
-          session_id: #clone(sid),
+          external_id: mem.clone(tid),
+          external_ref: mem.clone(ext_ref),
+          title: mem.clone(title),
+          cwd: mem.clone(cwd),
+          project_name: mem.clone(pname),
+          provider: mem.clone(mapped_prov),
+          model: mem.clone(model),
+          session_id: mem.clone(sid),
           resumable: resumable,
           message_count: msg_cnt,
           updated_at: updated_ms,
@@ -1367,7 +1373,7 @@ fn load_t3_thread_turns_with_db(
         // transcript message with identical text; skip consecutive duplicate user prompts.
         if strings.len(&acc.user) > 0 && strings.len(&acc.asst) == 0 && att_markers.len == 0 && txt == strings.text(&acc.user) {
           if msg_run_id.len > 0 {
-            in out { acc.t3_run_id = #clone(msg_run_id) }
+            in out { acc.t3_run_id = mem.clone(msg_run_id) }
           }
           acc.finished_at = max_i64(acc.finished_at, ts)
           continue
@@ -1377,13 +1383,13 @@ fn load_t3_thread_turns_with_db(
           if strings.len(&acc.user) > 0 { strings.push(&acc.user, "\n\n") }
           if att_markers.len > 0 { strings.push(&acc.user, att_markers) }
           if txt.len > 0 { strings.push(&acc.user, txt) }
-          if msg_run_id.len > 0 { acc.t3_run_id = #clone(msg_run_id) }
+          if msg_run_id.len > 0 { acc.t3_run_id = mem.clone(msg_run_id) }
         }
         turn_acc_touch_ts(&acc, ts)
       } else if role == "assistant" {
         in out {
           push_sep(&acc.asst, "\n\n", txt)
-          if msg_run_id.len > 0 { acc.t3_run_id = #clone(msg_run_id) }
+          if msg_run_id.len > 0 { acc.t3_run_id = mem.clone(msg_run_id) }
         }
         turn_acc_touch_ts(&acc, ts)
       }
@@ -1520,7 +1526,7 @@ fn load_t3_activities_with_db(
 
   home := home_dir()
   turn_step_ids := build_turn_step_ids(turns)
-  out := #alloc([]EventRecord, 600)
+  out := #alloc_many(EventRecord, 600)
   cnt: usize = 0
   for (sqlite.next(&stmt) catch false) && cnt < out.len {
     region scratch {
@@ -1554,7 +1560,7 @@ fn load_t3_activities_with_db(
           pr_u := extract_first_github_pr_url(p_output)
           if pr_u.len > 0 {
             in out_reg {
-              out[cnt] = .{ run_id: duet_run_id, step_id: #clone(step_id), kind: "pr_linked", text: #clone(pr_u), ts: ts }
+              out[cnt] = .{ run_id: duet_run_id, step_id: mem.clone(step_id), kind: "pr_linked", text: mem.clone(pr_u), ts: ts }
             }
             cnt += 1
           }
@@ -1628,7 +1634,7 @@ fn load_t3_activities_with_db(
       if ev_text.len == 0 { continue }
 
       in out_reg {
-        out[cnt] = .{ run_id: duet_run_id, step_id: #clone(step_id), kind: kind, text: #clone(ev_text), ts: ts }
+        out[cnt] = .{ run_id: duet_run_id, step_id: mem.clone(step_id), kind: kind, text: mem.clone(ev_text), ts: ts }
       }
       cnt += 1
     }
@@ -1677,7 +1683,7 @@ fn load_t3_prompts_with_db(
   defer sq_finish(&stmt)
 
   turn_step_ids := build_turn_step_ids(turns)
-  out := #alloc([]RunPromptRecord, 32)
+  out := #alloc_many(RunPromptRecord, 32)
   cnt: usize = 0
   for (sqlite.next(&stmt) catch false) && cnt < out.len {
     region scratch {
@@ -1738,14 +1744,14 @@ fn load_t3_prompts_with_db(
 
       in out_reg {
         out[cnt] = .{
-          id: #clone(pid),
+          id: mem.clone(pid),
           run_id: duet_run_id,
-          step_id: #clone(step_id),
-          title: #clone(title),
-          description: #clone(desc),
-          spec_json: #clone(spec_json),
+          step_id: mem.clone(step_id),
+          title: mem.clone(title),
+          description: mem.clone(desc),
+          spec_json: mem.clone(spec_json),
           status: status,
-          response_json: #clone(resp_json),
+          response_json: mem.clone(resp_json),
           is_secret: is_secret,
           created_at: created_ms,
           answered_at: ans_ts,
@@ -1820,13 +1826,13 @@ fn inspect_claude_jsonl_meta(file_path: str) ClaudeSessionMeta in region out {
       if sid.len == 0 {
         s := json_str(root, "sessionId")
         if s.len > 0 {
-          in out { sid = #clone(s) }
+          in out { sid = mem.clone(s) }
         }
       }
       if cwd.len == 0 {
         cpath := json_str(root, "cwd")
         if cpath.len > 0 {
-          in out { cwd = #clone(cpath) }
+          in out { cwd = mem.clone(cpath) }
         }
       }
       ts_str := json_str(root, "timestamp")
@@ -1841,14 +1847,14 @@ fn inspect_claude_jsonl_meta(file_path: str) ClaudeSessionMeta in region out {
           if title.len == 0 {
             cand := normalize_text_snippet(clean, 72)
             if cand.len > 0 && !strings.starts_with(cand, "<") {
-              in out { title = #clone(cand) }
+              in out { title = mem.clone(cand) }
             }
           }
         }
       } else if typ == "assistant" {
         m := json_str(msg, "model")
         if m.len > 0 && m != "<synthetic>" {
-          in out { model = #clone(m) }
+          in out { model = mem.clone(m) }
         }
         if strings.trim(extract_content_text(json.object_get(msg, "content"), false)).len > 0 { msg_cnt += 1 }
       }
@@ -1866,7 +1872,7 @@ fn inspect_claude_jsonl_meta(file_path: str) ClaudeSessionMeta in region out {
     model: model,
     message_count: msg_cnt,
     updated_at: last_ts,
-    file_path: #clone(file_path),
+    file_path: mem.clone(file_path),
   }
 }
 
@@ -1903,7 +1909,7 @@ fn scan_claude_code(eng: *Engine, bag: *ScanBag) ImportSourceSummary in region o
 
   // Sessions under ~/.claude/projects/<encoded-dir>/*.jsonl
   projects_dir := strings.format("{}/projects", claude_dir)
-  collected := #alloc([]ClaudeSessionMeta, 128)
+  collected := #alloc_many(ClaudeSessionMeta, 128)
   col_cnt: usize = 0
 
   if fs.exists(projects_dir) {
@@ -1935,13 +1941,13 @@ fn scan_claude_code(eng: *Engine, bag: *ScanBag) ImportSourceSummary in region o
               in out {
                 collected[#cast(usize, keep_idx)] = .{
                   valid: meta.valid,
-                  session_id: #clone(meta.session_id),
-                  cwd: #clone(meta.cwd),
-                  title: #clone(meta.title),
-                  model: #clone(meta.model),
+                  session_id: mem.clone(meta.session_id),
+                  cwd: mem.clone(meta.cwd),
+                  title: mem.clone(meta.title),
+                  model: mem.clone(meta.model),
                   message_count: meta.message_count,
                   updated_at: meta.updated_at,
-                  file_path: #clone(meta.file_path),
+                  file_path: mem.clone(meta.file_path),
                 }
               }
             }
@@ -2039,7 +2045,7 @@ fn load_claude_thread_turns(
       if cwd == "." {
         cpath := json_str(root, "cwd")
         if cpath.len > 0 {
-          in out { cwd = #clone(cpath) }
+          in out { cwd = mem.clone(cpath) }
         }
       }
       ts := parse_iso_ms(json_str(root, "timestamp"))
@@ -2051,14 +2057,14 @@ fn load_claude_thread_turns(
         if title.len == 0 {
           cand := normalize_text_snippet(txt, 72)
           if cand.len > 0 {
-            in out { title = #clone(cand) }
+            in out { title = mem.clone(cand) }
           }
         }
         in out { turn_acc_add(&acc, true, txt, "claude", model, ts, true) }
       } else if typ == "assistant" {
         m := json_str(msg, "model")
         if m.len > 0 && m != "<synthetic>" {
-          in out { model = #clone(m) }
+          in out { model = mem.clone(m) }
         }
         txt := strings.trim(extract_content_text(json.object_get(msg, "content"), false))
         if txt.len == 0 { continue }
@@ -2226,13 +2232,13 @@ fn scan_codex(eng: *Engine, bag: *ScanBag) ImportSourceSummary in region out {
             ext_ref := strings.format("codex:{}", tid)
             already := has_imported_external_ref_db(eng, ext_ref, tid)
             in out {
-              tid_c := #clone(tid)
-              cwd_c := #clone(cwd)
+              tid_c := mem.clone(tid)
+              cwd_c := mem.clone(cwd)
               push_import_thread(bag, .{
                 source: "codex",
                 external_id: tid_c,
-                external_ref: #clone(ext_ref),
-                title: #clone(title),
+                external_ref: mem.clone(ext_ref),
+                title: mem.clone(title),
                 cwd: cwd_c,
                 project_name: path_basename(cwd_c),
                 provider: "codex",
@@ -2241,7 +2247,7 @@ fn scan_codex(eng: *Engine, bag: *ScanBag) ImportSourceSummary in region out {
                 message_count: 1,
                 updated_at: upd,
                 already_imported: already,
-                source_path: #clone(rollout),
+                source_path: mem.clone(rollout),
               })
             }
           }
@@ -2288,7 +2294,7 @@ fn load_codex_thread_turns(
   acc := turn_acc_new(200)
   codex_root := strings.format("{}/.codex", home_dir())
   if rollout.len > 0 && is_path_within(codex_root, rollout) && fs.exists(rollout) {
-    out_rollout.* = #clone(rollout)
+    out_rollout.* = mem.clone(rollout)
     out_stat.* = stat_file(rollout)
     raw: str = read_text_capped(rollout, 8 * MiB) catch ""
     if raw.len > 0 {
@@ -2458,16 +2464,16 @@ fn scan_opencode(eng: *Engine, bag: *ScanBag) ImportSourceSummary in region out 
             already := has_imported_external_ref_db(eng, ext_ref, "")
             prov := map_external_provider(eng, "", model)
             in out {
-              dir_c := #clone(dir)
+              dir_c := mem.clone(dir)
               push_import_thread(bag, .{
                 source: "opencode",
-                external_id: #clone(sid),
-                external_ref: #clone(ext_ref),
-                title: #clone(title),
+                external_id: mem.clone(sid),
+                external_ref: mem.clone(ext_ref),
+                title: mem.clone(title),
                 cwd: dir_c,
                 project_name: path_basename(dir_c),
-                provider: #clone(prov),
-                model: #clone(model),
+                provider: mem.clone(prov),
+                model: mem.clone(model),
                 message_count: msg_cnt,
                 updated_at: upd,
                 already_imported: already,
@@ -2569,7 +2575,7 @@ fn scan_cursor_mcps(eng: *Engine, bag: *ScanBag) ImportSourceSummary in region {
 }
 
 fn scan_external_apps(eng: *Engine) ImportScanResponse in region {
-  sources := #alloc([]ImportSourceSummary, 5)
+  sources := #alloc_many(ImportSourceSummary, 5)
   bag: ScanBag
   #reserve(&bag.projects, 32)
   #reserve(&bag.proj_seen, 32)
@@ -2733,12 +2739,12 @@ fn apply_external_imports(eng: *Engine, req: *const ImportApplyRequest) ImportAp
   if req.threads.len > 0 {
     max_runs = req.threads.len
   }
-  imported_runs := #alloc([]ImportedRunInfo, max_runs)
+  imported_runs := #alloc_many(ImportedRunInfo, max_runs)
   run_cnt: usize = 0
   skipped_threads: usize = 0
   imported_mcps: usize = 0
   skipped_mcps: usize = 0
-  err_buf := #alloc([]str, max_runs + req.mcps.len + 1)
+  err_buf := #alloc_many(str, max_runs + req.mcps.len + 1)
   err_cnt: usize = 0
 
   t3_db: sqlite.Database = nil
@@ -2794,10 +2800,10 @@ fn apply_external_imports(eng: *Engine, req: *const ImportApplyRequest) ImportAp
       }
       in out {
         imported_runs[run_cnt] = .{
-          run_id: #clone(info.run_id),
-          workspace: #clone(info.workspace),
-          title: #clone(info.title),
-          source: #clone(info.source),
+          run_id: mem.clone(info.run_id),
+          workspace: mem.clone(info.workspace),
+          title: mem.clone(info.title),
+          source: mem.clone(info.source),
           resumable: info.resumable,
           settled: info.settled,
         }
@@ -2971,7 +2977,7 @@ fn import_from_file(eng: *Engine, req: *const ImportFileRequest) ImportFileRespo
         run_obj := json.object_get(parsed_json, "run")
         if title.len == 0 && json.is_object(run_obj) { title = json_str(run_obj, "title") }
         n := json.count(steps_arr)
-        tbuf := #alloc([]ImportedTurn, n)
+        tbuf := #alloc_many(ImportedTurn, n)
         tc: usize = 0
         next_st := steps_arr.first
         for next_st != nil && tc < n {
@@ -3107,7 +3113,7 @@ fn jsonl_stat_lookup(key: str, out_path: *str, out_stat: *FileStat) bool in regi
   }
   sync.release(&g_import_caches)
   if !st.ok { return false }
-  if plen > 0 { out_path.* = #clone(strings.from_bytes(pbuf[..plen])) }
+  if plen > 0 { out_path.* = mem.clone(strings.from_bytes(pbuf[..plen])) }
   out_stat.* = st
   return true
 }
@@ -3517,7 +3523,7 @@ fn sync_t3_subagents_for_parent(
     return false
   }
 
-  list := #alloc([]T3SubagentMeta, 64)
+  list := #alloc_many(T3SubagentMeta, 64)
   cnt: usize = 0
   {
     defer sq_finish(&stmt)
@@ -3534,10 +3540,10 @@ fn sync_t3_subagents_for_parent(
         completed_ms := parse_iso_ms(sq_text(&stmt, 9))
         in out {
           list[cnt] = .{
-            thread_id: #clone(tid),
-            title: #clone(t),
-            provider: #clone(prov),
-            model: #clone(mdl),
+            thread_id: mem.clone(tid),
+            title: mem.clone(t),
+            provider: mem.clone(prov),
+            model: mem.clone(mdl),
             created_ms: created_ms,
             updated_ms: updated_ms,
             status: st,
@@ -3692,7 +3698,7 @@ fn decode_hex_bytes(hex_s: str) []u8 in region {
     return empty
   }
   n := hex_s.len / 2
-  out := #alloc([]u8, n)
+  out := #alloc_many(u8, n)
   for i in 0..n {
     hi := hex_nibble_val(hex_s[i * 2])
     lo := hex_nibble_val(hex_s[i * 2 + 1])
@@ -3743,7 +3749,7 @@ fn strip_antigravity_subagent_prompt(raw: str) str in region {
   idx := strings.find(trimmed, "content=") catch { return trimmed }
   rest := trimmed[idx + 8..]
   end_tag := strings.find(rest, "</SYSTEM_MESSAGE>") catch rest.len
-  return strings.trim(#clone(rest[..end_tag]))
+  return strings.trim(mem.clone(rest[..end_tag]))
 }
 
 fn strip_outer_quotes(s: str) str {
@@ -3757,7 +3763,7 @@ fn push_ring_event(evs: []EventRecord, ev_cnt: *usize, run_id: str, step_id: str
     for k in 1..evs.len { evs[k - 1] = evs[k] }
     ev_cnt.* = evs.len - 1
   }
-  evs[ev_cnt.*] = .{ run_id: run_id, step_id: step_id, kind: kind, text: #clone(text), ts: ts }
+  evs[ev_cnt.*] = .{ run_id: run_id, step_id: step_id, kind: kind, text: mem.clone(text), ts: ts }
   ev_cnt.* += 1
 }
 
@@ -3776,7 +3782,7 @@ fn parse_antigravity_subagent_transcript(
   raw := read_text_capped(tpath, 8 * MiB) catch { return empty_evs }
   if raw.len == 0 { return empty_evs }
 
-  evs := #alloc([]EventRecord, 64)
+  evs := #alloc_many(EventRecord, 64)
   ev_cnt: usize = 0
   pos: usize = 0
   for {
@@ -3792,7 +3798,7 @@ fn parse_antigravity_subagent_transcript(
       if typ == "SYSTEM_MESSAGE" && out_prompt.*.len == 0 {
         c := strip_antigravity_subagent_prompt(json_str(obj, "content"))
         if c.len > 0 {
-          in out { out_prompt.* = #clone(c) }
+          in out { out_prompt.* = mem.clone(c) }
         }
         continue
       }
@@ -3800,7 +3806,7 @@ fn parse_antigravity_subagent_transcript(
 
       m := json_str(obj, "model")
       if m.len > 0 && out_model.*.len == 0 {
-        in out { out_model.* = #clone(m) }
+        in out { out_model.* = mem.clone(m) }
       }
       th := strings.trim(json_str(obj, "thinking"))
       if th.len > 0 {
@@ -3835,7 +3841,7 @@ fn parse_antigravity_subagent_transcript(
       }
       c := strings.trim(json_str(obj, "content"))
       if c.len > 0 {
-        in out { out_output.* = #clone(c) }
+        in out { out_output.* = mem.clone(c) }
       }
     }
   }
@@ -3960,7 +3966,7 @@ fn query_antigravity_subagents(where_tail: str, key: str, cap: usize) []Antigrav
     return empty
   }
   defer sq_finish(&stmt)
-  list := #alloc([]AntigravitySubagentMeta, cap)
+  list := #alloc_many(AntigravitySubagentMeta, cap)
   cnt: usize = 0
   for (sqlite.next(&stmt) catch false) && cnt < list.len {
     list[cnt] = read_antigravity_subagent_row(&stmt)

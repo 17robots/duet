@@ -2,6 +2,7 @@
 // and HTTP/1.1 chunked connection loop & worker pool.
 
 use "core/io"
+use "core/math"
 use "core/parse"
 use "core/slice"
 use "core/strings"
@@ -791,7 +792,7 @@ fn handle_http_request(response: *http.Response, request: *const http.Request) !
       auth_ok := false
       auth_buf: [2048]u8
       region auth_sec(auth_buf[..], label: "http.auth", zero_on_exit: true) {
-        qbuf := #alloc([]u8, 256)
+        qbuf := #alloc_many(u8, 256)
         tok := extract_request_device_token(request, qbuf)
         auth_ok = verify_device_token_db(app.eng, tok, ctx.peer.ip)
       }
@@ -888,7 +889,7 @@ fn advance_chunked_scan(buf: []const u8, used: usize, pos: *usize, in_trailers: 
       } else {
         break
       }
-      if chunk_size > (#max(usize) - val) / 16 { return -1 }
+      if chunk_size > (math.max_value<usize>() - val) / 16 { return -1 }
       chunk_size = chunk_size * 16 + val
       digits += 1
       k += 1
@@ -934,9 +935,13 @@ fn serve_dynamic_http(input: io.Reader, output: io.Writer, base_storage: []u8, c
     head_res := http.FrameResult{}
     head_ready := false
     for !head_ready {
-      fr := http.frame_request_head(base_storage[..used], base_storage.len) catch {
+      fr := http.frame_request_head(base_storage[..used], base_storage.len) catch err {
         err_resp := http.Response{ output: output, closing: true }
-        send_api_error(&err_resp, 400, "malformed HTTP request") catch {}
+        if err == .TooLarge(_) {
+          send_api_error(&err_resp, 431, "request headers too large") catch {}
+        } else {
+          send_api_error(&err_resp, 400, "malformed HTTP request") catch {}
+        }
         return
       }
       if fr.status == .Ready {
@@ -1012,19 +1017,27 @@ fn serve_dynamic_http(input: io.Reader, output: io.Writer, base_storage: []u8, c
         }
         used += n
       }
-      framed := http.frame_request_decoding(base_storage[..used], base_storage.len) catch {
+      framed := http.frame_request_decoding(base_storage[..used], base_storage.len) catch err {
         err_resp := http.Response{ output: output, closing: true }
-        send_api_error(&err_resp, 400, "invalid HTTP request") catch {}
+        if err == .TooLarge(_) {
+          send_api_error(&err_resp, 413, "request body too large") catch {}
+        } else {
+          send_api_error(&err_resp, 400, "invalid HTTP request") catch {}
+        }
         return
       }
       if framed.status != .Ready { return }
       req := framed.request
       req.context = ctx
       resp := http.Response{ output: output, head_only: req.method == "HEAD" }
-      handle_http_request(&resp, &req) catch {
+      handle_http_request(&resp, &req) catch err {
         if !resp.started {
           resp.closing = true
-          send_api_error(&resp, 500, "internal server error") catch {}
+          if err == .Capacity {
+            send_api_error(&resp, 413, "request payload too large") catch {}
+          } else {
+            send_api_error(&resp, 500, "internal server error") catch {}
+          }
         }
         return
       }
@@ -1056,7 +1069,7 @@ fn serve_dynamic_http(input: io.Reader, output: io.Writer, base_storage: []u8, c
 
       if !head_res.chunked {
         // Content-Length is known: fallibly allocate exact buffer and read remaining bytes in O(N).
-        big_buf = #try_alloc([]u8, needed) catch {
+        big_buf = #try_alloc_many(u8, needed) catch {
           err_resp := http.Response{ output: output, closing: true }
           send_api_error(&err_resp, 413, "request body exceeds memory limit") catch {}
           return
@@ -1085,7 +1098,7 @@ fn serve_dynamic_http(input: io.Reader, output: io.Writer, base_storage: []u8, c
         cur_cap := big_cap
         if cur_cap < big_used + 8192 { cur_cap = big_used + 8192 }
         if cur_cap > max_req_bytes { cur_cap = max_req_bytes }
-        big_buf = #try_alloc([]u8, cur_cap) catch {
+        big_buf = #try_alloc_many(u8, cur_cap) catch {
           err_resp := http.Response{ output: output, closing: true }
           send_api_error(&err_resp, 413, "request body exceeds memory limit") catch {}
           return
@@ -1113,7 +1126,7 @@ fn serve_dynamic_http(input: io.Reader, output: io.Writer, base_storage: []u8, c
             next_cap := big_buf.len * 2
             if next_cap < big_used + 16384 { next_cap = big_used + 16384 }
             if next_cap > max_req_bytes { next_cap = max_req_bytes }
-            next_buf := #try_alloc([]u8, next_cap) catch {
+            next_buf := #try_alloc_many(u8, next_cap) catch {
               err_resp := http.Response{ output: output, closing: true }
               send_api_error(&err_resp, 413, "request body exceeds memory limit") catch {}
               return
@@ -1134,9 +1147,13 @@ fn serve_dynamic_http(input: io.Reader, output: io.Writer, base_storage: []u8, c
         }
       }
 
-      framed_big := http.frame_request_decoding(big_buf[..big_used], max_req_bytes) catch {
+      framed_big := http.frame_request_decoding(big_buf[..big_used], max_req_bytes) catch err {
         err_resp := http.Response{ output: output, closing: true }
-        send_api_error(&err_resp, 413, "request body too large or invalid") catch {}
+        if err == .TooLarge(_) {
+          send_api_error(&err_resp, 413, "request body too large") catch {}
+        } else {
+          send_api_error(&err_resp, 400, "invalid HTTP request") catch {}
+        }
         return
       }
       if framed_big.status != .Ready {
@@ -1149,11 +1166,15 @@ fn serve_dynamic_http(input: io.Reader, output: io.Writer, base_storage: []u8, c
       req.context = ctx
       resp := http.Response{ output: output, head_only: req.method == "HEAD" }
       handle_ok := true
-      handle_http_request(&resp, &req) catch {
+      handle_http_request(&resp, &req) catch err {
         handle_ok = false
         if !resp.started {
           resp.closing = true
-          send_api_error(&resp, 500, "internal server error") catch {}
+          if err == .Capacity {
+            send_api_error(&resp, 413, "request payload too large") catch {}
+          } else {
+            send_api_error(&resp, 500, "internal server error") catch {}
+          }
         }
       }
       keep = handle_ok && req.keep_alive && !resp.closing
@@ -1193,7 +1214,7 @@ fn conn_worker_entry(slot: *ConnSlot) {
       peer: peer,
       fd: conn.descriptor,
     }
-    storage := #alloc([]u8, 16 * KiB)
+    storage := #alloc_many(u8, 16 * KiB)
     serve_dynamic_http(
       net.connection_reader(&conn),
       net.connection_writer(&conn),

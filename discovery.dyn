@@ -3,6 +3,8 @@
 
 use "core/io"
 use "core/encoding/json"
+use "core/math"
+use "core/mem"
 use "core/strings"
 use "std/fs"
 use "std/net/http"
@@ -34,7 +36,7 @@ fn invalidate_agy_auth_cache() {
 }
 
 fn ascii_lower(s: str) str in region {
-  out := #alloc([]u8, s.len)
+  out := #alloc_many(u8, s.len)
   for i in 0..s.len {
     c := s[i]
     if c >= 'A' && c <= 'Z' {
@@ -60,7 +62,7 @@ fn extract_semver(raw: str) str in region {
       if dots >= 2 {
         end := i
         for end > start && raw[end - 1] == '.' { end -= 1 }
-        return #clone(raw[start..end])
+        return mem.clone(raw[start..end])
       }
     } else {
       i += 1
@@ -77,8 +79,8 @@ fn parse_semver_parts(v: str) [3]i64 {
     c := v[i]
     if c >= '0' && c <= '9' {
       d := #cast(i64, c - '0')
-      if cur > (#max(i64) - d) / 10 {
-        cur = #max(i64)
+      if cur > (math.max_value<i64>() - d) / 10 {
+        cur = math.max_value<i64>()
       } else {
         cur = cur * 10 + d
       }
@@ -143,7 +145,7 @@ fn discover_antigravity_binary() str in region out {
         for e in entries {
           cand := strings.format("{}/{}/antigravity", vdir, e.name)
           if fs.exists(cand) {
-            in out { return #clone(cand) }
+            in out { return mem.clone(cand) }
           }
         }
       }
@@ -365,7 +367,7 @@ fn push_cat(
 }
 
 fn catalog_items() []ToolCatalogItem in region {
-  arr := #alloc([]ToolCatalogItem, 40)
+  arr := #alloc_many(ToolCatalogItem, 40)
   n: usize = 0
   // Coding Agents (12)
   push_cat(arr, &n, "claude", "Claude Code", "agent", "claude", "@anthropic-ai/claude-code", "", "claude-code")
@@ -425,7 +427,7 @@ fn suggest_update_cmd(item: ToolCatalogItem, bin_path: str) str in region {
 
 fn run_discovery(eng: *Engine, fetch_updates: bool) DiscoveryResponse in region {
   cat := catalog_items()
-  out := #alloc([]DiscoveredTool, cat.len)
+  out := #alloc_many(DiscoveredTool, cat.len)
 
   for item, i in cat {
     path: str = ""
@@ -532,11 +534,11 @@ fn run_tool_update(eng: *Engine, id: str) UpdateToolResponse in region out {
       }
       if cap.exit.code == 0 && cap.exit.signal == 0 {
         _ = run_discovery(eng, true)
-        in out { return .{ ok: true, output: #clone(strings.trim(cap.output)) } }
+        in out { return .{ ok: true, output: mem.clone(strings.trim(cap.output)) } }
       }
       msg := strings.trim(cap.errors)
       if msg.len == 0 { msg = strings.trim(cap.output) }
-      in out { return .{ ok: false, error: #clone(msg) } }
+      in out { return .{ ok: false, error: mem.clone(msg) } }
     }
   }
   return .{ ok: false, error: "Unknown tool id" }
@@ -694,7 +696,7 @@ fn fire_webhooks(eng: *Engine, event_name: str, run: *const RunRecord) {
             "--",
             c.endpoint,
           ]
-          _ = run_lab_cmd(curl, argv_pin[..], ".") catch .{}
+          _ = run_lab_cmd(curl, argv_pin[..], ".") catch {}
         } else {
           argv_lit: [15]str = [
             curl,
@@ -713,7 +715,7 @@ fn fire_webhooks(eng: *Engine, event_name: str, run: *const RunRecord) {
             "--",
             c.endpoint,
           ]
-          _ = run_lab_cmd(curl, argv_lit[..], ".") catch .{}
+          _ = run_lab_cmd(curl, argv_lit[..], ".") catch {}
         }
         continue
       }
@@ -744,18 +746,18 @@ fn cleanup_isolated_workspace(eng: *Engine, run: *const RunRecord, force_explici
   repo_dir := resolve_worktree_repo_dir(run)
   if run.vcs_kind == "jj" && run.worktree_branch.len > 0 {
     args: [3]str = ["workspace", "forget", run.worktree_branch]
-    _ = run_jj_raw(repo_dir, args[..]) catch .{}
+    _ = run_jj_raw(repo_dir, args[..]) catch {}
   } else {
     git_b := process.find_executable("git") catch ""
     if git_b.len > 0 {
       argv: [5]str = [git_b, "worktree", "remove", "--force", run.worktree_path]
-      _ = run_lab_cmd(git_b, argv[..], repo_dir) catch .{}
+      _ = run_lab_cmd(git_b, argv[..], repo_dir) catch {}
       prune_argv: [3]str = [git_b, "worktree", "prune"]
-      _ = run_lab_cmd(git_b, prune_argv[..], repo_dir) catch .{}
+      _ = run_lab_cmd(git_b, prune_argv[..], repo_dir) catch {}
       // Safe branch cleanup (-d only deletes merged/empty branches, never destroying unmerged commits)
       if run.worktree_branch.len > 0 && strings.starts_with(run.worktree_branch, "duet/") {
         br_argv: [4]str = [git_b, "branch", "-d", run.worktree_branch]
-        _ = run_lab_cmd(git_b, br_argv[..], repo_dir) catch .{}
+        _ = run_lab_cmd(git_b, br_argv[..], repo_dir) catch {}
       }
     }
   }
@@ -768,7 +770,7 @@ fn cleanup_isolated_workspace(eng: *Engine, run: *const RunRecord, force_explici
     rm_bin := process.find_executable("rm") catch ""
     if rm_bin.len > 0 {
       rm_argv: [4]str = [rm_bin, "-rf", "--", canon_wt]
-      _ = run_lab_cmd(rm_bin, rm_argv[..], repo_dir) catch .{}
+      _ = run_lab_cmd(rm_bin, rm_argv[..], repo_dir) catch {}
     }
   }
 }

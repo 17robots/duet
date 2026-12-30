@@ -30,7 +30,7 @@ const LabSpecs: [10]LabLanguageSpec = [
 ]
 
 fn detect_lab_languages() []LabLanguageInfo in region {
-  out := #alloc([]LabLanguageInfo, LabSpecs.len)
+  out := #alloc_many(LabLanguageInfo, LabSpecs.len)
   for spec, i in LabSpecs {
     found_b := process.find_executable(spec.tool) catch ""
     found: str = found_b
@@ -151,7 +151,7 @@ fn lab_safe_env(run_dir: str) []str in region {
     gocache = strings.format("{}/.gocache", trim_trailing_slash(run_dir))
   }
 
-  out := #alloc([]str, 9)
+  out := #alloc_many(str, 9)
   n: usize = 0
   out[n] = strings.format("PATH={}", path_v)
   n += 1

@@ -5,6 +5,7 @@
 //   (ydotool, wtype, dotool, xdotool) with safety modes, emergency kill switch & audit log.
 
 use "core/io"
+use "core/mem"
 use "core/parse"
 use "core/encoding/json"
 use "core/strings"
@@ -48,7 +49,7 @@ fn cu_discover_binary(name: str) str in region {
     }
   }
   sync.release(&g_cu_bin_cache)
-  if found_hit { return #clone(strings.from_bytes(path_copy[..copy_len])) }
+  if found_hit { return mem.clone(strings.from_bytes(path_copy[..copy_len])) }
 
   resolved := discover_binary(name)
   if resolved.len <= 256 {
@@ -213,7 +214,7 @@ fn cu_append_log(
   max_keep: usize = 24
   keep := existing.len
   if keep >= max_keep { keep = max_keep - 1 }
-  out := #alloc([]ComputerActionLog, keep + 1)
+  out := #alloc_many(ComputerActionLog, keep + 1)
   now := unix_ms()
   out[0] = .{
     id: now,
@@ -240,7 +241,7 @@ fn cu_list_niri_outputs() []ComputerOutputInfo in region {
   if cap.exit.code != 0 || cap.output.len == 0 { return empty }
   root := json.parse_borrowed(cap.output) catch { return empty }
   if !json.is_object(root) { return empty }
-  out := #alloc([]ComputerOutputInfo, 8)
+  out := #alloc_many(ComputerOutputInfo, 8)
   cnt: usize = 0
   cur := root.first
   for cur != nil && cnt < out.len {
@@ -255,7 +256,7 @@ fn cu_list_niri_outputs() []ComputerOutputInfo in region {
         if hv != nil { h = parse.value<i64>(hv.text) catch 0 }
       }
       out[cnt] = .{
-        name: #clone(cur.key),
+        name: mem.clone(cur.key),
         width: w,
         height: h,
       }
@@ -279,7 +280,7 @@ fn cu_list_niri_windows() []ComputerWindowInfo in region {
   if n == 0 { return empty }
   cap_n := n
   if cap_n > 48 { cap_n = 48 }
-  out := #alloc([]ComputerWindowInfo, cap_n)
+  out := #alloc_many(ComputerWindowInfo, cap_n)
   cnt: usize = 0
   seen: usize = 0
   next_item := root.first
@@ -299,8 +300,8 @@ fn cu_list_niri_windows() []ComputerWindowInfo in region {
     if json.is_bool(focv) { is_foc = focv.boolean }
     out[cnt] = .{
       id: wid,
-      title: #clone(json_str(item, "title")),
-      app_id: #clone(json_str(item, "app_id")),
+      title: mem.clone(json_str(item, "title")),
+      app_id: mem.clone(json_str(item, "app_id")),
       workspace_id: wsid,
       is_focused: is_foc,
     }
@@ -742,7 +743,7 @@ fn computer_execute_action(eng: *Engine, req: *const ComputerActionRequest) Comp
         cap_c := run_lab_cmd(ydo, ck[..], ".") catch (.{})
         ok = cap_c.exit.code == 0
         if ok && act == "double_click" {
-          _ = run_lab_cmd(ydo, ck[..], ".") catch (.{})
+          _ = run_lab_cmd(ydo, ck[..], ".") catch {}
         }
       }
       if ok { detail = strings.format("{} at {}", act, target) } else { err_msg = "ydotool failed (is ydotoold running?)" }

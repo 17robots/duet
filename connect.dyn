@@ -4,6 +4,7 @@
 use crypto_core "core/crypto/core"
 use "core/io"
 use "core/encoding/json"
+use "core/mem"
 use "core/strings"
 use "std/fs"
 use "std/net/socket"
@@ -169,7 +170,7 @@ fn inspect_peer_socket(fd: isize) PeerInfo in region {
     }
     txt_buf: [64]u8
     txt := socket.ip_text(txt_buf[..], ip)
-    if txt.len > 0 { return .{ is_loopback: false, ip: #clone(txt) } }
+    if txt.len > 0 { return .{ is_loopback: false, ip: mem.clone(txt) } }
     return .{ is_loopback: false, ip: "ipv6" }
   }
   return .{ is_loopback: false, ip: "unknown" }
@@ -191,7 +192,7 @@ fn read_random_bytes(dest: []u8) bool {
 fn generate_random_hex(num_bytes: usize) str in region {
   if num_bytes == 0 { return "" }
   hex_chars := "0123456789abcdef"
-  out := #alloc([]u8, num_bytes * 2)
+  out := #alloc_many(u8, num_bytes * 2)
   if num_bytes <= 64 {
     stack_raw: [64]u8
     defer crypto_core.zeroize(stack_raw[..num_bytes])
@@ -203,7 +204,7 @@ fn generate_random_hex(num_bytes: usize) str in region {
     }
     return strings.from_bytes(out)
   }
-  raw := #alloc([]u8, num_bytes)
+  raw := #alloc_many(u8, num_bytes)
   defer crypto_core.zeroize(raw)
   if !read_random_bytes(raw) { return "" }
   for i in 0..num_bytes {
@@ -219,7 +220,7 @@ fn generate_random_hex(num_bytes: usize) str in region {
 fn generate_pairing_code() str in region {
   alphabet := "ABCDEFGHJKMNPQRSTUVWXYZ23456789"
   limit: u8 = 248 // 8 * 31
-  out := #alloc([]u8, 9)
+  out := #alloc_many(u8, 9)
   pos: usize = 0
   buf: [32]u8
   defer crypto_core.zeroize(buf[..])
@@ -282,7 +283,7 @@ fn detect_lan_ip() str in region {
     slash := strings.find_byte(rest, '/') catch rest.len
     cand := strings.trim(rest[..slash])
     if cand.len >= 7 && !strings.starts_with(cand, "127.") && !strings.starts_with(cand, "169.254.") {
-      return #clone(cand)
+      return mem.clone(cand)
     }
   }
   return ""
@@ -306,12 +307,12 @@ fn detect_connect_network() ConnectNetworkInfo in region {
         self_node := json.object_get(root, "Self")
         if json.is_object(self_node) {
           hn := json_str(self_node, "HostName")
-          if hn.len > 0 { info.host_name = #clone(hn) }
+          if hn.len > 0 { info.host_name = mem.clone(hn) }
           dns := json_str(self_node, "DNSName")
           if dns.len > 0 {
             // Strip trailing dot from FQDN ("arch-desktop.tail.ts.net.")
             if dns[dns.len - 1] == '.' { dns = dns[..dns.len - 1] }
-            info.tailscale_dns = #clone(dns)
+            info.tailscale_dns = mem.clone(dns)
           }
           on := json.object_get(self_node, "Online")
           if json.is_bool(on) { info.tailscale_online = on.boolean }
@@ -322,7 +323,7 @@ fn detect_connect_network() ConnectNetworkInfo in region {
               ip_val := next_ip
               next_ip = next_ip.next
               if json.is_string(ip_val) && strings.contains(ip_val.text, ".") {
-                info.tailscale_ip = #clone(ip_val.text)
+                info.tailscale_ip = mem.clone(ip_val.text)
                 break
               }
             }
@@ -347,11 +348,11 @@ fn build_connect_urls(
   port: u16,
   public_url: str,
 ) []str in region {
-  out := #alloc([]str, 5)
+  out := #alloc_many(str, 5)
   cnt: usize = 0
   clean_pub := trim_trailing_slash(strings.trim(public_url))
   if clean_pub.len > 0 {
-    out[cnt] = #clone(clean_pub)
+    out[cnt] = mem.clone(clean_pub)
     cnt += 1
   }
   if net_info.tailscale_ip.len > 0 {
@@ -542,7 +543,7 @@ fn push_worker_entry(slot: *PushWorkerSlot) {
   region work(label: "connect.push_worker", limit: 256 * KiB) {
     curl := process.find_executable("curl") catch ""
     if curl.len == 0 { return }
-    payload := #clone(slot.payload.json)
+    payload := mem.clone(slot.payload.json)
     _ = ensure_private_tmp_dir()
     rand_tag := generate_random_hex(8)
     if rand_tag.len == 0 { return }
@@ -594,7 +595,7 @@ fn fire_mobile_push(eng: *Engine, event_kind: str, run: *const RunRecord) {
     if ws.len == 0 { ws = "home" }
     body_txt := strings.format("/{}: {}", ws, label)
 
-    msgs := #alloc([]ExpoPushMessage, tokens.len)
+    msgs := #alloc_many(ExpoPushMessage, tokens.len)
     for tok, i in tokens {
       msgs[i] = .{
         to: tok,
@@ -639,7 +640,7 @@ fn fire_mobile_push(eng: *Engine, event_kind: str, run: *const RunRecord) {
 
     payload := JsonCache{ mem: region(label: "connect.push_payload", limit: 64 * KiB) }
     in payload.mem {
-      payload.json = #clone(encoded)
+      payload.json = mem.clone(encoded)
     }
     slot.payload = #take(&payload)
     #clear(&slot.tmem.mem)
@@ -911,7 +912,7 @@ fn pair_remote_duet_host(
     endpoint: url,
     scope: "global",
   }
-  _ = upsert_connection_db(eng, &conn_req) catch .{}
+  _ = upsert_connection_db(eng, &conn_req) catch {}
 
   return .{
     ok: true,

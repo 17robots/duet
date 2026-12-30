@@ -1,6 +1,7 @@
 use "std/fs"
 use "std/process"
 use "vendor/sqlite"
+use "core/math"
 use "core/strings"
 
 fn strip_dcf_quotes(raw: str) str {
@@ -101,7 +102,7 @@ fn parse_usd_to_micros(raw: str) i64 {
     frac = frac * 10
     frac_digits += 1
   }
-  if dollars > (#max(i64) - frac) / 1_000_000 { return MaxUsdMicros }
+  if dollars > (math.max_value<i64>() - frac) / 1_000_000 { return MaxUsdMicros }
   return dollars * 1_000_000 + frac
 }
 

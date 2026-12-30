@@ -98,8 +98,8 @@ fn pick_audit_provider(
 
 fn api_diff_audit(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
   region {
-    req := json.unmarshal_bytes<DiffAuditRequest>(request.body) catch {
-      try send_api_error(response, 400, "invalid JSON body")
+    req := json.unmarshal_bytes<DiffAuditRequest>(request.body) catch err {
+      try send_json_parse_error(response, err, "invalid JSON body")
       return
     }
     cwd := strings.trim(req.dir)
@@ -260,8 +260,8 @@ fn api_prs_viewed_get(response: *http.Response, request: *const http.Request, ap
 fn api_prs_viewed_set(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
   region {
     number := try http.param(request, "number")
-    req := json.unmarshal_bytes<PrViewedToggleRequest>(request.body) catch {
-      try send_api_error(response, 400, "invalid JSON payload")
+    req := json.unmarshal_bytes<PrViewedToggleRequest>(request.body) catch err {
+      try send_json_parse_error(response, err, "invalid JSON payload")
       return
     }
     dir := req.dir
@@ -371,8 +371,8 @@ fn api_prs_inspect(response: *http.Response, request: *const http.Request, app: 
 
 fn api_prs_merge(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
   region {
-    req := json.unmarshal_bytes<PrActionRequest>(request.body) catch {
-      try send_api_error(response, 400, "invalid JSON payload")
+    req := json.unmarshal_bytes<PrActionRequest>(request.body) catch err {
+      try send_json_parse_error(response, err, "invalid JSON payload")
       return
     }
     if req.dir.len > 0 && !is_allowed_workspace_dir(app.eng, req.dir) {
@@ -389,8 +389,8 @@ fn api_prs_merge(response: *http.Response, request: *const http.Request, app: *S
 
 fn api_prs_ready(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
   region {
-    req := json.unmarshal_bytes<PrActionRequest>(request.body) catch {
-      try send_api_error(response, 400, "invalid JSON payload")
+    req := json.unmarshal_bytes<PrActionRequest>(request.body) catch err {
+      try send_json_parse_error(response, err, "invalid JSON payload")
       return
     }
     if req.dir.len > 0 && !is_allowed_workspace_dir(app.eng, req.dir) {
@@ -407,8 +407,8 @@ fn api_prs_ready(response: *http.Response, request: *const http.Request, app: *S
 
 fn api_prs_rerun_target(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
   region {
-    req := json.unmarshal_bytes<PrActionRequest>(request.body) catch {
-      try send_api_error(response, 400, "invalid JSON payload")
+    req := json.unmarshal_bytes<PrActionRequest>(request.body) catch err {
+      try send_json_parse_error(response, err, "invalid JSON payload")
       return
     }
     if req.dir.len > 0 && !is_allowed_workspace_dir(app.eng, req.dir) {
@@ -442,7 +442,7 @@ fn api_issues_list(response: *http.Response, request: *const http.Request, app: 
     // Aggregate open issues across ALL connected trackers (GitHub CLI + GitHub API + Linear + GitLab + Jira)
     ws_list := list_workspace_summaries_db(app.eng)
     settings := load_app_settings(app.eng)
-    all_buf := #alloc([]IssueSummary, 40)
+    all_buf := #alloc_many(IssueSummary, 40)
     total: usize = 0
     seen_dirs: [8]str
     seen_cnt: usize = 0
@@ -561,18 +561,18 @@ fn compute_vcs_conflicts(active_wts: []WorktreeThreadItem) []ConflictFileEntry i
   for i in 0..active_wts.len {
     for f in active_wts[i].files {
       if f.len == 0 { continue }
-      ti := file_idx[f] catch tracks.len
-      if ti >= tracks.len {
-        file_idx[f] = tracks.len
-        tr := ConflictFileTrack{ file: f, last_wt: i }
-        #push(&tr.wts, i)
-        #push(&tracks, #take(&tr))
-      } else {
-        tr := &tracks[ti]
+      tip := #get(&file_idx, f) catch nil
+      if tip != nil {
+        tr := &tracks[tip.*]
         if tr.last_wt != i {
           #push(&tr.wts, i)
           tr.last_wt = i
         }
+      } else {
+        #set(&file_idx, f, tracks.len)
+        tr := ConflictFileTrack{ file: f, last_wt: i }
+        #push(&tr.wts, i)
+        #push(&tracks, #take(&tr))
       }
     }
   }
@@ -583,9 +583,9 @@ fn compute_vcs_conflicts(active_wts: []WorktreeThreadItem) []ConflictFileEntry i
   for *tr in tracks {
     if overlaps.len >= 64 { break }
     if tr.wts.len < 2 { continue }
-    rids := #alloc([]str, tr.wts.len)
-    brs := #alloc([]str, tr.wts.len)
-    tits := #alloc([]str, tr.wts.len)
+    rids := #alloc_many(str, tr.wts.len)
+    brs := #alloc_many(str, tr.wts.len)
+    tits := #alloc_many(str, tr.wts.len)
     for wt_i, hi in tr.wts {
       active_wts[wt_i].overlapping = true
       rids[hi] = active_wts[wt_i].run_id
@@ -614,7 +614,7 @@ fn api_vcs_conflicts(response: *http.Response, request: *const http.Request, app
     ws := strings.trim(http.query_or(request, "workspace", ws_buf[..], "") catch "")
     wt_runs := list_active_worktree_runs_db(app.eng, ws)
 
-    wt_items := #alloc([]WorktreeThreadItem, wt_runs.len)
+    wt_items := #alloc_many(WorktreeThreadItem, wt_runs.len)
     wt_cnt: usize = 0
     for r in wt_runs {
       if !fs.exists(r.worktree_path) { continue }
@@ -650,8 +650,8 @@ fn api_vcs_conflicts(response: *http.Response, request: *const http.Request, app
 
 fn api_vcs_merge_worktree(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
   region {
-    req := json.unmarshal_bytes<MergeWorktreeRequest>(request.body) catch {
-      try send_api_error(response, 400, "invalid JSON body")
+    req := json.unmarshal_bytes<MergeWorktreeRequest>(request.body) catch err {
+      try send_json_parse_error(response, err, "invalid JSON body")
       return
     }
     run := get_run(app.eng, req.run_id) catch {
@@ -742,8 +742,8 @@ fn get_cached_vcs_tools(eng: *Engine, force: bool) VcsToolsStatus in region {
 
 fn api_git_file_action(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
   region {
-    req := json.unmarshal_bytes<GitFileActionRequest>(request.body) catch {
-      try send_api_error(response, 400, "invalid git file action payload")
+    req := json.unmarshal_bytes<GitFileActionRequest>(request.body) catch err {
+      try send_json_parse_error(response, err, "invalid git file action payload")
       return
     }
     dir := strings.trim(req.dir)
@@ -811,7 +811,7 @@ fn api_git_branches(response: *http.Response, request: *const http.Request, app:
     }
     argv_b: [4]str = [git_exe, "branch", "--format=%(HEAD)\t%(refname:short)\t%(upstream:short)\t%(contents:subject)", "--sort=-committerdate"]
     res_b := run_lab_cmd(git_exe, argv_b[..], dir) catch .{ exit: .{ code: 1 }, output: "" }
-    b_list := #alloc([]GitBranchInfo, 64)
+    b_list := #alloc_many(GitBranchInfo, 64)
     b_count: usize = 0
     cur_branch := ""
     if res_b.exit.code == 0 {
@@ -841,7 +841,7 @@ fn api_git_branches(response: *http.Response, request: *const http.Request, app:
     }
     argv_s: [4]str = [git_exe, "stash", "list", "--format=%gd\t%gs"]
     res_s := run_lab_cmd(git_exe, argv_s[..], dir) catch .{ exit: .{ code: 1 }, output: "" }
-    s_list := #alloc([]GitStashItem, 24)
+    s_list := #alloc_many(GitStashItem, 24)
     s_count: usize = 0
     if res_s.exit.code == 0 {
       slines := strings.split(res_s.output, "\n")
@@ -868,8 +868,8 @@ fn api_git_branches(response: *http.Response, request: *const http.Request, app:
 
 fn api_git_branch_action(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
   region {
-    req := json.unmarshal_bytes<GitBranchActionRequest>(request.body) catch {
-      try send_api_error(response, 400, "invalid branch action payload")
+    req := json.unmarshal_bytes<GitBranchActionRequest>(request.body) catch err {
+      try send_json_parse_error(response, err, "invalid branch action payload")
       return
     }
     dir := strings.trim(req.dir)
@@ -910,8 +910,8 @@ fn api_git_branch_action(response: *http.Response, request: *const http.Request,
 
 fn api_git_stash_action(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
   region {
-    req := json.unmarshal_bytes<GitStashActionRequest>(request.body) catch {
-      try send_api_error(response, 400, "invalid stash action payload")
+    req := json.unmarshal_bytes<GitStashActionRequest>(request.body) catch err {
+      try send_json_parse_error(response, err, "invalid stash action payload")
       return
     }
     dir := strings.trim(req.dir)
@@ -1023,8 +1023,8 @@ fn validate_git_hunk_patch(patch: str) bool {
 
 fn api_git_hunk_action(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
   region {
-    req := json.unmarshal_bytes<GitHunkActionRequest>(request.body) catch {
-      try send_api_error(response, 400, "invalid hunk action payload")
+    req := json.unmarshal_bytes<GitHunkActionRequest>(request.body) catch err {
+      try send_json_parse_error(response, err, "invalid hunk action payload")
       return
     }
     dir := strings.trim(req.dir)
@@ -1097,8 +1097,8 @@ fn api_git_hunk_action(response: *http.Response, request: *const http.Request, a
 
 fn api_git_commit_message(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
   region {
-    req := json.unmarshal_bytes<GitCommitMsgRequest>(request.body) catch {
-      try send_api_error(response, 400, "invalid commit message request")
+    req := json.unmarshal_bytes<GitCommitMsgRequest>(request.body) catch err {
+      try send_json_parse_error(response, err, "invalid commit message request")
       return
     }
     dir := strings.trim(req.dir)
@@ -1199,8 +1199,8 @@ fn api_vcs_ship_status(response: *http.Response, request: *const http.Request, a
 
 fn api_vcs_commit(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
   region {
-    req := json.unmarshal_bytes<VcsCommitRequest>(request.body) catch {
-      try send_api_error(response, 400, "invalid JSON payload")
+    req := json.unmarshal_bytes<VcsCommitRequest>(request.body) catch err {
+      try send_json_parse_error(response, err, "invalid JSON payload")
       return
     }
     vdir := strings.trim(req.cwd)
@@ -1218,8 +1218,8 @@ fn api_vcs_commit(response: *http.Response, request: *const http.Request, app: *
 
 fn api_vcs_pr_create(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
   region {
-    req := json.unmarshal_bytes<VcsPrCreateRequest>(request.body) catch {
-      try send_api_error(response, 400, "invalid JSON payload")
+    req := json.unmarshal_bytes<VcsPrCreateRequest>(request.body) catch err {
+      try send_json_parse_error(response, err, "invalid JSON payload")
       return
     }
     vdir := strings.trim(req.cwd)

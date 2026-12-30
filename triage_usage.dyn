@@ -45,7 +45,7 @@ fn estimate_model_cost_micros(provider: str, model: str, input_tok: i64, output_
 
 struct SnoozeRequest {
   until_ms: i64,
-  duration_mins: i64,
+  duration_mins: i64 = 60,
   limit_auto_resume: bool,
 }
 
@@ -93,7 +93,7 @@ struct PlanSaveFileRequest {
 fn api_run_snooze(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
   region {
     id := try http.param(request, "id")
-    req := json.unmarshal_bytes<SnoozeRequest>(request.body) catch (.{ duration_mins: 60 })
+    req := json.unmarshal_bytes<SnoozeRequest>(request.body) catch .{}
     now := unix_ms()
     until := req.until_ms
     if until <= now {
@@ -270,8 +270,8 @@ fn api_vault_archived_list(response: *http.Response, request: *const http.Reques
 
 fn api_runs_bulk(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
   region {
-    req := json.unmarshal_bytes<BulkTriageRequest>(request.body) catch {
-      try send_api_error(response, 400, "invalid JSON")
+    req := json.unmarshal_bytes<BulkTriageRequest>(request.body) catch err {
+      try send_json_parse_error(response, err, "invalid JSON")
       return
     }
     now := unix_ms()
@@ -514,8 +514,8 @@ fn api_run_suggest_prompt(response: *http.Response, request: *const http.Request
 fn api_run_plans_save_file(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
   region {
     id := try http.param(request, "id")
-    req := json.unmarshal_bytes<PlanSaveFileRequest>(request.body) catch {
-      try send_api_error(response, 400, "invalid JSON")
+    req := json.unmarshal_bytes<PlanSaveFileRequest>(request.body) catch err {
+      try send_json_parse_error(response, err, "invalid JSON")
       return
     }
     run := get_run(app.eng, id) catch {
@@ -616,8 +616,8 @@ fn api_thread_groups_list(response: *http.Response, _request: *const http.Reques
 
 fn api_thread_groups_upsert(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
   region {
-    req := json.unmarshal_bytes<ThreadGroupRequest>(request.body) catch {
-      try send_api_error(response, 400, "invalid JSON")
+    req := json.unmarshal_bytes<ThreadGroupRequest>(request.body) catch err {
+      try send_json_parse_error(response, err, "invalid JSON")
       return
     }
     if strings.trim(req.name).len == 0 {
@@ -730,8 +730,8 @@ fn api_saved_views_list(response: *http.Response, request: *const http.Request, 
 
 fn api_saved_views_upsert(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
   region {
-    req := json.unmarshal_bytes<SavedViewRequest>(request.body) catch {
-      try send_api_error(response, 400, "invalid JSON")
+    req := json.unmarshal_bytes<SavedViewRequest>(request.body) catch err {
+      try send_json_parse_error(response, err, "invalid JSON")
       return
     }
     now := unix_ms()
@@ -825,8 +825,8 @@ fn api_project_meta_list(response: *http.Response, _request: *const http.Request
 
 fn api_project_meta_upsert(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
   region {
-    req := json.unmarshal_bytes<ProjectMetaRequest>(request.body) catch {
-      try send_api_error(response, 400, "invalid JSON")
+    req := json.unmarshal_bytes<ProjectMetaRequest>(request.body) catch err {
+      try send_json_parse_error(response, err, "invalid JSON")
       return
     }
     if req.workspace.len == 0 {
@@ -1126,12 +1126,12 @@ fn build_usage_dashboard_json(eng: *Engine, period: str) str in region {
       rl_msg := sq_text(&s_runs, 10)
 
       if res_at > now_ms {
-        ri := rl_idx[prov] catch rl_list.len
-        if ri < rl_list.len {
-          rl_list[ri].resets_at = res_at
-          rl_list[ri].message = rl_msg
+        rip := #get(&rl_idx, prov) catch nil
+        if rip != nil {
+          rl_list[rip.*].resets_at = res_at
+          rl_list[rip.*].message = rl_msg
         } else if rl_list.len < 32 {
-          rl_idx[prov] = rl_list.len
+          #set(&rl_idx, prov, rl_list.len)
           #push(&rl_list, .{ provider: prov, resets_at: res_at, message: rl_msg })
         }
       }
@@ -1149,7 +1149,7 @@ fn build_usage_dashboard_json(eng: *Engine, period: str) str in region {
       rates := usage_rate_for(model, prov, custom_prices[..])
       if !rates.known && (inp + outp) > 0 && model.len > 0 && unpriced.len < 64 {
         if !(model in unpriced_seen) {
-          unpriced_seen[model] = true
+          #set(&unpriced_seen, model, true)
           #push(&unpriced, model)
         }
       }
@@ -1171,11 +1171,14 @@ fn build_usage_dashboard_json(eng: *Engine, period: str) str in region {
       tot_cache_savings += savings
 
       bkey := (created / bucket_ms) * bucket_ms
-      bi := bucket_idx[bkey] catch buckets.len
-      b_found := bi < buckets.len
-      if !b_found && buckets.len < 64 {
+      bip := #get(&bucket_idx, bkey) catch nil
+      bi: usize = buckets.len
+      b_found := bip != nil
+      if b_found {
+        bi = bip.*
+      } else if buckets.len < 64 {
         bi = buckets.len
-        bucket_idx[bkey] = bi
+        #set(&bucket_idx, bkey, bi)
         #push(&buckets, .{ ts: bkey })
         b_found = true
       }
@@ -1197,11 +1200,14 @@ fn build_usage_dashboard_json(eng: *Engine, period: str) str in region {
         }
       }
 
-      bpi := prov_idx[prov] catch by_prov.len
-      bp_found := bpi < by_prov.len
-      if !bp_found && by_prov.len < 32 {
+      bpip := #get(&prov_idx, prov) catch nil
+      bpi: usize = by_prov.len
+      bp_found := bpip != nil
+      if bp_found {
+        bpi = bpip.*
+      } else if by_prov.len < 32 {
         bpi = by_prov.len
-        prov_idx[prov] = bpi
+        #set(&prov_idx, prov, bpi)
         #push(&by_prov, .{ provider: prov })
         bp_found = true
       }
@@ -1218,11 +1224,14 @@ fn build_usage_dashboard_json(eng: *Engine, period: str) str in region {
       mk := model
       if mk.len == 0 { mk = prov }
       if mk.len == 0 { mk = "default" }
-      bmi := model_idx[mk] catch by_model.len
-      bm_found := bmi < by_model.len
-      if !bm_found && by_model.len < 128 {
+      bmip := #get(&model_idx, mk) catch nil
+      bmi: usize = by_model.len
+      bm_found := bmip != nil
+      if bm_found {
+        bmi = bmip.*
+      } else if by_model.len < 128 {
         bmi = by_model.len
-        model_idx[mk] = bmi
+        #set(&model_idx, mk, bmi)
         #push(&by_model, .{ model: mk, provider: prov, priced: rates.known })
         bm_found = true
       }
@@ -1373,12 +1382,12 @@ fn build_usage_dashboard_json(eng: *Engine, period: str) str in region {
     rl_hit := false
     rl_resets: i64 = (now_ms / w5h_ms + 1) * w5h_ms
     rl_msg: str = ""
-    rli := rl_idx[pid] catch rl_list.len
-    if rli < rl_list.len {
+    rlip := #get(&rl_idx, pid) catch nil
+    if rlip != nil {
       rl_hit = true
       pct5 = 100.0
-      rl_resets = rl_list[rli].resets_at
-      rl_msg = rl_list[rli].message
+      rl_resets = rl_list[rlip.*].resets_at
+      rl_msg = rl_list[rlip.*].message
     }
 
     json.object_begin(&w)
@@ -1440,8 +1449,8 @@ fn api_usage_dashboard(response: *http.Response, request: *const http.Request, a
 
 fn api_usage_pricing_save(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
   region {
-    req := json.unmarshal_bytes<ModelPricingRequest>(request.body) catch {
-      try send_api_error(response, 400, "invalid JSON")
+    req := json.unmarshal_bytes<ModelPricingRequest>(request.body) catch err {
+      try send_json_parse_error(response, err, "invalid JSON")
       return
     }
     if strings.trim(req.model_id).len == 0 {
@@ -1616,8 +1625,8 @@ fn merge_provider_env_json(incoming_json: str, existing_json: str) str in region
 
 fn api_provider_instances_upsert(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
   region {
-    req := json.unmarshal_bytes<ProviderInstanceRequest>(request.body) catch {
-      try send_api_error(response, 400, "invalid JSON")
+    req := json.unmarshal_bytes<ProviderInstanceRequest>(request.body) catch err {
+      try send_json_parse_error(response, err, "invalid JSON")
       return
     }
     now := unix_ms()
@@ -1813,8 +1822,8 @@ struct ScheduleUpdateRequest {
 fn api_schedules_update(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
   region {
     id := try http.param(request, "id")
-    req := json.unmarshal_bytes<ScheduleUpdateRequest>(request.body) catch {
-      try send_api_error(response, 400, "invalid JSON")
+    req := json.unmarshal_bytes<ScheduleUpdateRequest>(request.body) catch err {
+      try send_json_parse_error(response, err, "invalid JSON")
       return
     }
     ctx := request_conn_ctx(request)
@@ -1992,8 +2001,8 @@ fn api_workflow_questions_list(response: *http.Response, _request: *const http.R
 fn api_workflow_question_answer(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
   region {
     qid := try http.param(request, "id")
-    req := json.unmarshal_bytes<WorkflowQuestionAnswerRequest>(request.body) catch {
-      try send_api_error(response, 400, "invalid JSON")
+    req := json.unmarshal_bytes<WorkflowQuestionAnswerRequest>(request.body) catch err {
+      try send_json_parse_error(response, err, "invalid JSON")
       return
     }
     now := unix_ms()

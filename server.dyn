@@ -2,6 +2,7 @@
 
 use "core/fmt"
 use "core/io"
+use "core/mem"
 use "core/parse"
 use "core/encoding/json"
 use "core/strings"
@@ -80,6 +81,14 @@ fn send_json_raw(response: *http.Response, status: u16, encoded: str) !io.IoErr 
 
 fn send_api_error(response: *http.Response, status: u16, msg: str) !io.IoErr {
   try send_json_value<ApiError>(response, status, .{ error: msg })
+}
+
+fn send_json_parse_error(response: *http.Response, err: parse.ParseErr, msg: str) !io.IoErr {
+  if err == .TooLarge(_) {
+    try send_api_error(response, 413, "request payload too large")
+  } else {
+    try send_api_error(response, 400, msg)
+  }
 }
 
 fn dir_has_dic_file(dir_path: str) bool {
@@ -202,8 +211,8 @@ fn is_safe_provider_command(cmd: str) bool {
 
 fn api_config_save(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
   region {
-    req := json.unmarshal_bytes<SaveConfigRequest>(request.body) catch {
-      try send_api_error(response, 400, "invalid JSON body")
+    req := json.unmarshal_bytes<SaveConfigRequest>(request.body) catch err {
+      try send_json_parse_error(response, err, "invalid JSON body")
       return
     }
     cfg_mutate_gate_enter(app.eng)
@@ -365,8 +374,8 @@ fn is_safe_project_root_dir(eng: *Engine, raw_dir: str) bool in region {
 
 fn api_provider_upsert(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
   region {
-    req := json.unmarshal_bytes<UpsertProviderRequest>(request.body) catch {
-      try send_api_error(response, 400, "invalid JSON body")
+    req := json.unmarshal_bytes<UpsertProviderRequest>(request.body) catch err {
+      try send_json_parse_error(response, err, "invalid JSON body")
       return
     }
     id := strings.trim(req.id)
@@ -426,7 +435,7 @@ fn api_provider_upsert(response: *http.Response, request: *const http.Request, a
 
     new_count := cur.providers.len
     if found_idx < 0 { new_count += 1 }
-    next_provs := #alloc([]ProviderConfig, new_count)
+    next_provs := #alloc_many(ProviderConfig, new_count)
     for p, i in cur.providers {
       next_provs[i] = p
     }
@@ -476,7 +485,7 @@ fn api_provider_delete(response: *http.Response, request: *const http.Request, a
       })
       return
     }
-    kept := #alloc([]ProviderConfig, cur.providers.len)
+    kept := #alloc_many(ProviderConfig, cur.providers.len)
     n: usize = 0
     for p in cur.providers {
       if p.id != id {
@@ -597,8 +606,8 @@ fn api_files_read(response: *http.Response, request: *const http.Request, app: *
 
 fn api_files_write(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
   region {
-    req := json.unmarshal_bytes<FileWriteRequest>(request.body) catch {
-      try send_api_error(response, 400, "invalid file write payload")
+    req := json.unmarshal_bytes<FileWriteRequest>(request.body) catch err {
+      try send_json_parse_error(response, err, "invalid file write payload")
       return
     }
     if !is_allowed_workspace_dir(app.eng, req.dir) {
@@ -707,8 +716,8 @@ fn api_projects_discover(response: *http.Response, request: *const http.Request,
 
 fn api_projects_create(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
   region {
-    req := json.unmarshal_bytes<CreateProjectRequest>(request.body) catch {
-      try send_api_error(response, 400, "invalid project create payload")
+    req := json.unmarshal_bytes<CreateProjectRequest>(request.body) catch err {
+      try send_json_parse_error(response, err, "invalid project create payload")
       return
     }
     pdir := strings.trim(req.parent_dir)
@@ -741,8 +750,8 @@ fn api_projects_context(response: *http.Response, request: *const http.Request, 
 
 fn api_projects_verify(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
   region {
-    req := json.unmarshal_bytes<ProjectVerifyRequest>(request.body) catch {
-      try send_api_error(response, 400, "invalid verify request JSON")
+    req := json.unmarshal_bytes<ProjectVerifyRequest>(request.body) catch err {
+      try send_json_parse_error(response, err, "invalid verify request JSON")
       return
     }
     vdir := strings.trim(req.cwd)
@@ -804,7 +813,7 @@ fn raise_desktop_window() {
         if win_id > 0 {
           id_str := strings.format("{}", win_id)
           focus_argv: [6]str = [niri, "msg", "action", "focus-window", "--id", id_str]
-          _ = run_lab_cmd_timeout(niri, focus_argv[..], ".", 8 * KiB, 3) catch .{}
+          _ = run_lab_cmd_timeout(niri, focus_argv[..], ".", 8 * KiB, 3) catch {}
         }
       }
     }
@@ -965,10 +974,10 @@ fn notify_worker_entry(slot: *NotifyWorkerSlot) {
   }
 
   region {
-    title := #clone(strings.from_bytes(slot.title[..slot.title_len]))
-    body := #clone(strings.from_bytes(slot.body[..slot.body_len]))
-    urg := #clone(strings.from_bytes(slot.urgency[..slot.urgency_len]))
-    run_id := #clone(strings.from_bytes(slot.run_id[..slot.run_id_len]))
+    title := mem.clone(strings.from_bytes(slot.title[..slot.title_len]))
+    body := mem.clone(strings.from_bytes(slot.body[..slot.body_len]))
+    urg := mem.clone(strings.from_bytes(slot.urgency[..slot.urgency_len]))
+    run_id := mem.clone(strings.from_bytes(slot.run_id[..slot.run_id_len]))
 
     ns := process.find_executable("notify-send") catch ""
     if ns.len == 0 { return }
@@ -1054,7 +1063,7 @@ fn spawn_desktop_notify(eng: *Engine, title: str, body: str, urg: str, run_id: s
       ns := process.find_executable("notify-send") catch ""
       if ns.len > 0 {
         argv: [8]str = [ns, "--app-name=duet", "--icon=duet", "-u", urg, "--", safe_title, safe_body]
-        _ = run_lab_cmd_timeout(ns, argv[..], ".", 8 * KiB, 5) catch .{}
+        _ = run_lab_cmd_timeout(ns, argv[..], ".", 8 * KiB, 5) catch {}
       }
       return
     }
@@ -1100,8 +1109,8 @@ fn spawn_desktop_notify(eng: *Engine, title: str, body: str, urg: str, run_id: s
 
 fn api_desktop_notify(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
   region {
-    req := json.unmarshal_bytes<DesktopNotifyRequest>(request.body) catch {
-      try send_api_error(response, 400, "invalid notify payload")
+    req := json.unmarshal_bytes<DesktopNotifyRequest>(request.body) catch err {
+      try send_json_parse_error(response, err, "invalid notify payload")
       return
     }
     title := strings.trim(req.title)
@@ -1127,7 +1136,7 @@ fn sanitize_ws_name_from_dir(dir: str) str in region {
   if slash < trimmed.len && slash + 1 < trimmed.len {
     base = trimmed[slash + 1..]
   }
-  out := #alloc([]u8, base.len)
+  out := #alloc_many(u8, base.len)
   n: usize = 0
   for b in base {
     c := b
@@ -1148,8 +1157,8 @@ fn sanitize_ws_name_from_dir(dir: str) str in region {
 
 fn api_open_dir(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
   region {
-    req := json.unmarshal_bytes<OpenDirRequest>(request.body) catch {
-      try send_api_error(response, 400, "invalid open-dir payload")
+    req := json.unmarshal_bytes<OpenDirRequest>(request.body) catch err {
+      try send_json_parse_error(response, err, "invalid open-dir payload")
       return
     }
     dir := strings.trim(req.dir)
@@ -1185,8 +1194,8 @@ fn api_open_dir(response: *http.Response, request: *const http.Request, app: *Se
 fn api_open_url(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
   _ = app
   region {
-    req := json.unmarshal_bytes<OpenUrlRequest>(request.body) catch {
-      try send_api_error(response, 400, "invalid JSON payload")
+    req := json.unmarshal_bytes<OpenUrlRequest>(request.body) catch err {
+      try send_json_parse_error(response, err, "invalid JSON payload")
       return
     }
     res := open_url_external(req.url)
@@ -1253,11 +1262,11 @@ fn api_bridge_test(response: *http.Response, request: *const http.Request, app: 
 
 fn api_race_scorecard(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
   region out_reg {
-    req := json.unmarshal_bytes<RaceScorecardRequest>(request.body) catch {
-      try send_api_error(response, 400, "invalid JSON body")
+    req := json.unmarshal_bytes<RaceScorecardRequest>(request.body) catch err {
+      try send_json_parse_error(response, err, "invalid JSON body")
       return
     }
-    out := #alloc([]RaceEntryResult, req.run_ids.len)
+    out := #alloc_many(RaceEntryResult, req.run_ids.len)
     cnt: usize = 0
     for rid in req.run_ids {
       region scratch {
@@ -1295,19 +1304,19 @@ fn api_race_scorecard(response: *http.Response, request: *const http.Request, ap
         }
         in out_reg {
           out[cnt] = .{
-            run_id: #clone(run.id),
-            provider: #clone(prov),
-            model: #clone(mod),
-            status: #clone(run.status),
-            worktree_branch: #clone(run.worktree_branch),
-            worktree_path: #clone(run.worktree_path),
+            run_id: mem.clone(run.id),
+            provider: mem.clone(prov),
+            model: mem.clone(mod),
+            status: mem.clone(run.status),
+            worktree_branch: mem.clone(run.worktree_branch),
+            worktree_path: mem.clone(run.worktree_path),
             additions: #cast(i64, ds.insertions),
             deletions: #cast(i64, ds.deletions),
             files_changed: #cast(i64, ds.files),
             verify_ran: v_ran,
             verify_ok: v_ok,
             verify_ms: v_ms,
-            verify_output: #clone(v_out),
+            verify_output: mem.clone(v_out),
             duration_ms: dur,
             cost_micros: run.cost_micros,
           }
@@ -1321,8 +1330,8 @@ fn api_race_scorecard(response: *http.Response, request: *const http.Request, ap
 
 fn api_race_adopt(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
   region {
-    req := json.unmarshal_bytes<RaceAdoptRequest>(request.body) catch {
-      try send_api_error(response, 400, "invalid JSON body")
+    req := json.unmarshal_bytes<RaceAdoptRequest>(request.body) catch err {
+      try send_json_parse_error(response, err, "invalid JSON body")
       return
     }
     winner := get_run(app.eng, req.winner_run_id) catch {
@@ -1446,8 +1455,8 @@ fn api_knowledge_get(response: *http.Response, request: *const http.Request, app
 
 fn api_knowledge_save(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
   region {
-    req := json.unmarshal_bytes<KnowledgeSaveRequest>(request.body) catch {
-      try send_api_error(response, 400, "invalid JSON body")
+    req := json.unmarshal_bytes<KnowledgeSaveRequest>(request.body) catch err {
+      try send_json_parse_error(response, err, "invalid JSON body")
       return
     }
     if !is_allowed_workspace_dir(app.eng, req.dir) {
@@ -1473,8 +1482,8 @@ fn api_analytics(response: *http.Response, request: *const http.Request, app: *S
 fn api_html_preview(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
   _ = app
   region {
-    req := json.unmarshal_bytes<HtmlPreviewRequest>(request.body) catch {
-      try send_api_error(response, 400, "invalid JSON payload")
+    req := json.unmarshal_bytes<HtmlPreviewRequest>(request.body) catch err {
+      try send_json_parse_error(response, err, "invalid JSON payload")
       return
     }
     res := run_html_preview(app.eng, &req)
@@ -1495,8 +1504,8 @@ fn api_browser_status(response: *http.Response, request: *const http.Request, ap
 
 fn api_browser_command(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
   region {
-    req := json.unmarshal_bytes<BrowserCommandRequest>(request.body) catch {
-      try send_api_error(response, 400, "invalid JSON payload")
+    req := json.unmarshal_bytes<BrowserCommandRequest>(request.body) catch err {
+      try send_json_parse_error(response, err, "invalid JSON payload")
       return
     }
     res := run_browser_command(app.eng, &req)
@@ -1515,8 +1524,8 @@ fn api_lab_languages(response: *http.Response, request: *const http.Request, app
 
 fn api_lab_run(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
   region {
-    req := json.unmarshal_bytes<LabRunRequest>(request.body) catch {
-      try send_api_error(response, 400, "invalid JSON payload")
+    req := json.unmarshal_bytes<LabRunRequest>(request.body) catch err {
+      try send_json_parse_error(response, err, "invalid JSON payload")
       return
     }
     res := execute_lab_snippet(app.eng, req)
@@ -1526,8 +1535,8 @@ fn api_lab_run(response: *http.Response, request: *const http.Request, app: *Ser
 
 fn api_workflows_validate(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
   region {
-    req := json.unmarshal_bytes<ValidateWorkflowRequest>(request.body) catch {
-      try send_api_error(response, 400, "invalid JSON payload")
+    req := json.unmarshal_bytes<ValidateWorkflowRequest>(request.body) catch err {
+      try send_json_parse_error(response, err, "invalid JSON payload")
       return
     }
     res := validate_workflow_source(req.source, app.eng.workflow_schema)
@@ -1537,8 +1546,8 @@ fn api_workflows_validate(response: *http.Response, request: *const http.Request
 
 fn api_workflows_save(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
   region {
-    req := json.unmarshal_bytes<SaveWorkflowRequest>(request.body) catch {
-      try send_api_error(response, 400, "invalid JSON payload")
+    req := json.unmarshal_bytes<SaveWorkflowRequest>(request.body) catch err {
+      try send_json_parse_error(response, err, "invalid JSON payload")
       return
     }
     res := save_workflow_file(eng_workflows_dir(app.eng), app.eng.workflow_schema, req)
@@ -1622,7 +1631,7 @@ fn build_run_detail_windowed(
   tail_events: i64,
 ) RunDetailResponse in region {
   child_runs := list_child_runs(eng, run.id)
-  children := #alloc([]SubagentSummary, child_runs.len)
+  children := #alloc_many(SubagentSummary, child_runs.len)
   empty_evs: []EventRecord
   empty_steps: []StepRecord
 
@@ -1641,7 +1650,7 @@ fn build_run_detail_windowed(
     compact_steps_all = get_compact_children_steps_db(eng, run.id)
     #reserve(&compact_step_idx, compact_steps_all.len)
     for cs, ci in compact_steps_all {
-      compact_step_idx[cs.run_id] = ci
+      #set(&compact_step_idx, cs.run_id, ci)
     }
   }
   need_fallback_activity := false
@@ -1650,8 +1659,8 @@ fn build_run_detail_windowed(
       if c.status == "running" || c.status == "waiting_approval" || c.status == "waiting_input" {
         continue
       }
-      si := compact_step_idx[c.id] catch compact_steps_all.len
-      if si >= compact_steps_all.len || compact_steps_all[si].output.len == 0 {
+      sip := #get(&compact_step_idx, c.id) catch nil
+      if sip == nil || compact_steps_all[sip.*].output.len == 0 {
         need_fallback_activity = true
         break
       }
@@ -1663,7 +1672,7 @@ fn build_run_detail_windowed(
     compact_evs_all = get_latest_children_activity_db(eng, run.id)
     #reserve(&compact_ev_idx, compact_evs_all.len)
     for ce, ei in compact_evs_all {
-      compact_ev_idx[ce.run_id] = ei
+      #set(&compact_ev_idx, ce.run_id, ei)
     }
   }
 
@@ -1676,14 +1685,16 @@ fn build_run_detail_windowed(
       }
     } else {
       c_steps := empty_steps
-      si := compact_step_idx[c.id] catch compact_steps_all.len
-      if si < compact_steps_all.len {
+      sip := #get(&compact_step_idx, c.id) catch nil
+      if sip != nil {
+        si := sip.*
         c_steps = compact_steps_all[si..si + 1]
       }
       c_evs := empty_evs
       if c_steps.len == 0 || c_steps[0].output.len == 0 {
-        ei := compact_ev_idx[c.id] catch compact_evs_all.len
-        if ei < compact_evs_all.len {
+        eip := #get(&compact_ev_idx, c.id) catch nil
+        if eip != nil {
+          ei := eip.*
           c_evs = compact_evs_all[ei..ei + 1]
         }
       }
@@ -1723,8 +1734,8 @@ fn is_elevated_run_mode(mode: str) bool {
 
 fn api_runs_create(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
   region {
-    req := json.unmarshal_bytes<CreateRunRequest>(request.body) catch {
-      try send_api_error(response, 400, "invalid JSON payload")
+    req := json.unmarshal_bytes<CreateRunRequest>(request.body) catch err {
+      try send_json_parse_error(response, err, "invalid JSON payload")
       return
     }
     if strings.trim(req.prompt).len == 0 && strings.trim(req.workflow).len == 0 {
@@ -1806,8 +1817,8 @@ fn api_run_detail(response: *http.Response, request: *const http.Request, app: *
 fn api_run_delegate(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
   region {
     parent_id := try http.param(request, "id")
-    req := json.unmarshal_bytes<DelegateRequest>(request.body) catch {
-      try send_api_error(response, 400, "invalid JSON payload")
+    req := json.unmarshal_bytes<DelegateRequest>(request.body) catch err {
+      try send_json_parse_error(response, err, "invalid JSON payload")
       return
     }
     if strings.trim(req.prompt).len == 0 {
@@ -1859,8 +1870,8 @@ fn api_run_promote(response: *http.Response, request: *const http.Request, app: 
 fn api_run_launch_thread(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
   region {
     parent_id := try http.param(request, "id")
-    req := json.unmarshal_bytes<LaunchThreadRequest>(request.body) catch {
-      try send_api_error(response, 400, "invalid launch-thread payload")
+    req := json.unmarshal_bytes<LaunchThreadRequest>(request.body) catch err {
+      try send_json_parse_error(response, err, "invalid launch-thread payload")
       return
     }
     if strings.trim(req.prompt).len == 0 {
@@ -1924,8 +1935,8 @@ fn api_run_board_list(response: *http.Response, request: *const http.Request, ap
 fn api_run_board_post(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
   region {
     run_id := try http.param(request, "id")
-    req := json.unmarshal_bytes<PostBoardNoteRequest>(request.body) catch {
-      try send_api_error(response, 400, "invalid board note payload")
+    req := json.unmarshal_bytes<PostBoardNoteRequest>(request.body) catch err {
+      try send_json_parse_error(response, err, "invalid board note payload")
       return
     }
     if strings.trim(req.content).len == 0 && strings.trim(req.files).len == 0 {
@@ -1955,8 +1966,8 @@ fn api_memory_get(response: *http.Response, request: *const http.Request, app: *
 
 fn api_memory_upsert(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
   region {
-    req := json.unmarshal_bytes<UpsertProjectMemoryRequest>(request.body) catch {
-      try send_api_error(response, 400, "invalid project memory payload")
+    req := json.unmarshal_bytes<UpsertProjectMemoryRequest>(request.body) catch err {
+      try send_json_parse_error(response, err, "invalid project memory payload")
       return
     }
     ctx := request_conn_ctx(request)
@@ -1984,8 +1995,8 @@ struct ThemeBgRequest {
 fn api_ui_theme_bg(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
   _ = app
   region {
-    req := json.unmarshal_bytes<ThemeBgRequest>(request.body) catch {
-      try send_api_error(response, 400, "invalid theme-bg payload")
+    req := json.unmarshal_bytes<ThemeBgRequest>(request.body) catch err {
+      try send_json_parse_error(response, err, "invalid theme-bg payload")
       return
     }
     bg := strings.trim(req.bg)
@@ -2014,8 +2025,8 @@ fn api_ui_theme_bg(response: *http.Response, request: *const http.Request, app: 
 
 fn api_ui_open_pane(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
   region {
-    req := json.unmarshal_bytes<OpenPaneRequest>(request.body) catch {
-      try send_api_error(response, 400, "invalid open-pane payload")
+    req := json.unmarshal_bytes<OpenPaneRequest>(request.body) catch err {
+      try send_json_parse_error(response, err, "invalid open-pane payload")
       return
     }
     kind := strings.trim(req.kind)
@@ -2061,8 +2072,8 @@ fn api_run_rewind_branch(response: *http.Response, request: *const http.Request,
       try send_api_error(response, 404, "run not found")
       return
     }
-    req := json.unmarshal_bytes<RewindBranchRequest>(request.body) catch {
-      try send_api_error(response, 400, "invalid JSON body")
+    req := json.unmarshal_bytes<RewindBranchRequest>(request.body) catch err {
+      try send_json_parse_error(response, err, "invalid JSON body")
       return
     }
     prompt := strings.trim(req.prompt)
@@ -2156,8 +2167,8 @@ fn api_jj_status(response: *http.Response, request: *const http.Request, app: *S
 
 fn api_jj_action(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
   region {
-    req := json.unmarshal_bytes<JjActionRequest>(request.body) catch {
-      try send_api_error(response, 400, "invalid JSON payload")
+    req := json.unmarshal_bytes<JjActionRequest>(request.body) catch err {
+      try send_json_parse_error(response, err, "invalid JSON payload")
       return
     }
     jdir := strings.trim(req.cwd)
@@ -2182,8 +2193,8 @@ fn api_import_scan(response: *http.Response, request: *const http.Request, app: 
 
 fn api_import_apply(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
   region {
-    req := json.unmarshal_bytes<ImportApplyRequest>(request.body) catch {
-      try send_api_error(response, 400, "invalid import request JSON")
+    req := json.unmarshal_bytes<ImportApplyRequest>(request.body) catch err {
+      try send_json_parse_error(response, err, "invalid import request JSON")
       return
     }
     res := apply_external_imports(app.eng, &req)
@@ -2193,8 +2204,8 @@ fn api_import_apply(response: *http.Response, request: *const http.Request, app:
 
 fn api_import_file(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
   region {
-    req := json.unmarshal_bytes<ImportFileRequest>(request.body) catch {
-      try send_api_error(response, 400, "invalid file import request JSON")
+    req := json.unmarshal_bytes<ImportFileRequest>(request.body) catch err {
+      try send_json_parse_error(response, err, "invalid file import request JSON")
       return
     }
     res := import_from_file(app.eng, &req)
@@ -2230,7 +2241,7 @@ fn api_computer_status(response: *http.Response, request: *const http.Request, a
 
 fn api_computer_screenshot(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
   region {
-    req := json.unmarshal_bytes<ComputerScreenshotRequest>(request.body) catch .{ window_id: 0, show_pointer: true }
+    req := json.unmarshal_bytes<ComputerScreenshotRequest>(request.body) catch .{}
     res := computer_capture_screenshot(app.eng, &req)
     status: u16 = 200
     if !res.ok { status = 400 }
@@ -2240,8 +2251,8 @@ fn api_computer_screenshot(response: *http.Response, request: *const http.Reques
 
 fn api_computer_action(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
   region {
-    req := json.unmarshal_bytes<ComputerActionRequest>(request.body) catch {
-      try send_api_error(response, 400, "invalid computer action JSON")
+    req := json.unmarshal_bytes<ComputerActionRequest>(request.body) catch err {
+      try send_json_parse_error(response, err, "invalid computer action JSON")
       return
     }
     ctx := request_conn_ctx(request)
@@ -2259,8 +2270,8 @@ fn api_computer_action(response: *http.Response, request: *const http.Request, a
 
 fn api_computer_safety(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
   region {
-    req := json.unmarshal_bytes<ComputerSafetyRequest>(request.body) catch {
-      try send_api_error(response, 400, "invalid safety payload JSON")
+    req := json.unmarshal_bytes<ComputerSafetyRequest>(request.body) catch err {
+      try send_json_parse_error(response, err, "invalid safety payload JSON")
       return
     }
     ctx := request_conn_ctx(request)
@@ -2298,8 +2309,8 @@ fn api_connect_pair(response: *http.Response, request: *const http.Request, app:
 fn api_connect_claim(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
   region {
     ctx := request_conn_ctx(request)
-    req := json.unmarshal_bytes<ClaimPairingRequest>(request.body) catch {
-      try send_api_error(response, 400, "invalid pairing claim JSON")
+    req := json.unmarshal_bytes<ClaimPairingRequest>(request.body) catch err {
+      try send_json_parse_error(response, err, "invalid pairing claim JSON")
       return
     }
     res := claim_pairing(app.eng, app.port, &req, ctx.peer.ip)
@@ -2318,8 +2329,8 @@ fn api_connect_device_revoke(response: *http.Response, request: *const http.Requ
 
 fn api_connect_public_url(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
   region {
-    req := json.unmarshal_bytes<SetPublicUrlRequest>(request.body) catch {
-      try send_api_error(response, 400, "invalid JSON")
+    req := json.unmarshal_bytes<SetPublicUrlRequest>(request.body) catch err {
+      try send_json_parse_error(response, err, "invalid JSON")
       return
     }
     set_kv_setting_db(app.eng, "connect_public_url", trim_trailing_slash(strings.trim(req.public_url)))
@@ -2330,8 +2341,8 @@ fn api_connect_public_url(response: *http.Response, request: *const http.Request
 
 fn api_connect_push_token(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
   region {
-    req := json.unmarshal_bytes<RegisterPushTokenRequest>(request.body) catch {
-      try send_api_error(response, 400, "invalid push token JSON")
+    req := json.unmarshal_bytes<RegisterPushTokenRequest>(request.body) catch err {
+      try send_json_parse_error(response, err, "invalid push token JSON")
       return
     }
     qbuf: [256]u8
@@ -2343,8 +2354,8 @@ fn api_connect_push_token(response: *http.Response, request: *const http.Request
 
 fn api_connect_tailscale_serve(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
   region {
-    req := json.unmarshal_bytes<TailscaleServeRequest>(request.body) catch {
-      try send_api_error(response, 400, "invalid tailscale serve request")
+    req := json.unmarshal_bytes<TailscaleServeRequest>(request.body) catch err {
+      try send_json_parse_error(response, err, "invalid tailscale serve request")
       return
     }
     res := toggle_tailscale_serve(app.eng, app.port, app.bind_all, strings.trim(req.mode))
@@ -2363,8 +2374,8 @@ fn api_connect_remotes_list(response: *http.Response, request: *const http.Reque
 
 fn api_connect_remotes_pair(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
   region {
-    req := json.unmarshal_bytes<PairRemoteHostRequest>(request.body) catch {
-      try send_api_error(response, 400, "invalid remote pair JSON")
+    req := json.unmarshal_bytes<PairRemoteHostRequest>(request.body) catch err {
+      try send_json_parse_error(response, err, "invalid remote pair JSON")
       return
     }
     res := pair_remote_duet_host(app.eng, &req)
@@ -2383,8 +2394,8 @@ fn api_connect_remotes_delete(response: *http.Response, request: *const http.Req
 fn api_connect_remotes_launch(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
   region {
     id := try http.param(request, "id")
-    req := json.unmarshal_bytes<RemoteLaunchRequest>(request.body) catch {
-      try send_api_error(response, 400, "invalid remote launch JSON")
+    req := json.unmarshal_bytes<RemoteLaunchRequest>(request.body) catch err {
+      try send_json_parse_error(response, err, "invalid remote launch JSON")
       return
     }
     res := launch_on_remote_host(app.eng, id, &req)
@@ -2433,8 +2444,8 @@ fn api_connect_relay_get(response: *http.Response, request: *const http.Request,
 
 fn api_connect_relay_save(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
   region {
-    req := json.unmarshal_bytes<RelayConfigRequest>(request.body) catch {
-      try send_api_error(response, 400, "invalid relay config JSON")
+    req := json.unmarshal_bytes<RelayConfigRequest>(request.body) catch err {
+      try send_json_parse_error(response, err, "invalid relay config JSON")
       return
     }
     st := save_relay_config(app.eng, &req)
@@ -2448,8 +2459,8 @@ fn api_connect_relay_save(response: *http.Response, request: *const http.Request
 fn api_run_html_render(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
   region {
     run_id := try http.param(request, "id")
-    req := json.unmarshal_bytes<HtmlRenderRequest>(request.body) catch {
-      try send_api_error(response, 400, "invalid JSON payload")
+    req := json.unmarshal_bytes<HtmlRenderRequest>(request.body) catch err {
+      try send_json_parse_error(response, err, "invalid JSON payload")
       return
     }
     html_src := req.html
@@ -2534,8 +2545,8 @@ fn api_run_prompts_list(response: *http.Response, request: *const http.Request, 
 fn api_run_prompts_create(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
   region {
     run_id := try http.param(request, "id")
-    req := json.unmarshal_bytes<CreatePromptRequest>(request.body) catch {
-      try send_api_error(response, 400, "invalid JSON payload")
+    req := json.unmarshal_bytes<CreatePromptRequest>(request.body) catch err {
+      try send_json_parse_error(response, err, "invalid JSON payload")
       return
     }
     eff := req
@@ -2583,8 +2594,8 @@ fn api_run_prompt_answer(response: *http.Response, request: *const http.Request,
   region {
     run_id := try http.param(request, "id")
     pid := try http.param(request, "pid")
-    req := json.unmarshal_bytes<AnswerPromptRequest>(request.body) catch {
-      try send_api_error(response, 400, "invalid JSON payload")
+    req := json.unmarshal_bytes<AnswerPromptRequest>(request.body) catch err {
+      try send_json_parse_error(response, err, "invalid JSON payload")
       return
     }
     rec := answer_run_prompt_db(app.eng, run_id, pid, "answered", req.response_json)
@@ -2626,8 +2637,8 @@ fn api_run_prompt_dismiss(response: *http.Response, request: *const http.Request
 fn api_run_tasks_update(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
   region {
     run_id := try http.param(request, "id")
-    req := json.unmarshal_bytes<UpdateTasksRequest>(request.body) catch {
-      try send_api_error(response, 400, "invalid JSON payload")
+    req := json.unmarshal_bytes<UpdateTasksRequest>(request.body) catch err {
+      try send_json_parse_error(response, err, "invalid JSON payload")
       return
     }
     step_id := req.step_id
@@ -2649,8 +2660,8 @@ fn api_sync_state_get(response: *http.Response, request: *const http.Request, ap
 
 fn api_sync_state_save(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
   region {
-    req := json.unmarshal_bytes<SyncStatePayload>(request.body) catch {
-      try send_api_error(response, 400, "invalid sync state JSON")
+    req := json.unmarshal_bytes<SyncStatePayload>(request.body) catch err {
+      try send_json_parse_error(response, err, "invalid sync state JSON")
       return
     }
     ws_json := strings.trim(req.workspace_dirs_json)
@@ -2720,8 +2731,8 @@ fn api_run_queue_save(response: *http.Response, request: *const http.Request, ap
       try send_api_error(response, 400, "run id is required")
       return
     }
-    req := json.unmarshal_bytes<RunQueueSaveRequest>(request.body) catch {
-      try send_api_error(response, 400, "invalid queue JSON")
+    req := json.unmarshal_bytes<RunQueueSaveRequest>(request.body) catch err {
+      try send_json_parse_error(response, err, "invalid queue JSON")
       return
     }
     if req.items.len > 64 {
@@ -2772,8 +2783,8 @@ fn api_run_queue_claim(response: *http.Response, request: *const http.Request, a
       try send_api_error(response, 400, "run id is required")
       return
     }
-    req := json.unmarshal_bytes<RunQueueClaimRequest>(request.body) catch {
-      try send_api_error(response, 400, "invalid claim JSON")
+    req := json.unmarshal_bytes<RunQueueClaimRequest>(request.body) catch err {
+      try send_json_parse_error(response, err, "invalid claim JSON")
       return
     }
     msg_id := strings.trim(req.id)
@@ -2823,8 +2834,8 @@ fn api_connections_list(response: *http.Response, request: *const http.Request, 
 
 fn api_connections_upsert(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
   region {
-    req := json.unmarshal_bytes<UpsertConnectionRequest>(request.body) catch {
-      try send_api_error(response, 400, "invalid JSON payload")
+    req := json.unmarshal_bytes<UpsertConnectionRequest>(request.body) catch err {
+      try send_json_parse_error(response, err, "invalid JSON payload")
       return
     }
     if strings.trim(req.name).len == 0 {
@@ -2874,8 +2885,8 @@ fn api_settings_get(response: *http.Response, request: *const http.Request, app:
 
 fn api_settings_save(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
   region {
-    req := json.unmarshal_bytes<AppSettings>(request.body) catch {
-      try send_api_error(response, 400, "invalid JSON payload")
+    req := json.unmarshal_bytes<AppSettings>(request.body) catch err {
+      try send_json_parse_error(response, err, "invalid JSON payload")
       return
     }
     ctx := request_conn_ctx(request)
@@ -2898,7 +2909,7 @@ g_audit_busy: atomic.AtomicU32
 fn audit_gate_enter() {
   sync.lock(&g_audit_lock)
   for atomic.load_u32(&g_audit_busy, atomic.Acquire) != 0 {
-    _ = sync.condition_wait_timeout(&g_audit_cond, &g_audit_lock, 100 * time.Millisecond) catch .TimedOut
+    _ = sync.condition_wait_timeout(&g_audit_cond, &g_audit_lock, 100 * time.Millisecond) catch {}
   }
   atomic.store_u32(&g_audit_busy, 1, atomic.Release)
   sync.unlock(&g_audit_lock)
@@ -2946,7 +2957,7 @@ fn api_permissions_audit_get(response: *http.Response, _request: *const http.Req
       parsed_buf[n] = ent
       n += 1
     }
-    entries := #alloc([]ApprovalAuditEntry, n)
+    entries := #alloc_many(ApprovalAuditEntry, n)
     for i in 0..n { entries[i] = parsed_buf[i] }
 
     // Scan private hook_allow_dir() for active per-thread allowlists (allow-<run_id>.txt)
@@ -2990,15 +3001,15 @@ fn api_permissions_audit_get(response: *http.Response, _request: *const http.Req
         }
         if t_cnt > 0 {
           in out_reg {
-            tools := #alloc([]str, t_cnt)
-            for j in 0..t_cnt { tools[j] = #clone(t_buf[j]) }
-            allow_buf[al_cnt] = .{ run_id: #clone(rid), tools: tools }
+            tools := #alloc_many(str, t_cnt)
+            for j in 0..t_cnt { tools[j] = mem.clone(t_buf[j]) }
+            allow_buf[al_cnt] = .{ run_id: mem.clone(rid), tools: tools }
           }
           al_cnt += 1
         }
       }
     }
-    allowlists := #alloc([]ActiveThreadAllowlist, al_cnt)
+    allowlists := #alloc_many(ActiveThreadAllowlist, al_cnt)
     for i in 0..al_cnt { allowlists[i] = allow_buf[i] }
 
     try send_json_value<PermissionAuditResponse>(response, 200, .{
@@ -3010,8 +3021,8 @@ fn api_permissions_audit_get(response: *http.Response, _request: *const http.Req
 
 fn api_permissions_audit_post(response: *http.Response, request: *const http.Request, _app: *ServerApp) !io.IoErr {
   region {
-    ent := json.unmarshal_bytes<ApprovalAuditEntry>(request.body) catch {
-      try send_api_error(response, 400, "invalid audit entry")
+    ent := json.unmarshal_bytes<ApprovalAuditEntry>(request.body) catch err {
+      try send_json_parse_error(response, err, "invalid audit entry")
       return
     }
     eff := ent
@@ -3063,8 +3074,8 @@ fn api_permissions_audit_post(response: *http.Response, request: *const http.Req
 
 fn api_permissions_revoke(response: *http.Response, request: *const http.Request, _app: *ServerApp) !io.IoErr {
   region {
-    req := json.unmarshal_bytes<PermissionRevokeRequest>(request.body) catch {
-      try send_api_error(response, 400, "invalid revoke request")
+    req := json.unmarshal_bytes<PermissionRevokeRequest>(request.body) catch err {
+      try send_json_parse_error(response, err, "invalid revoke request")
       return
     }
     rid := strings.trim(req.run_id)
@@ -3105,8 +3116,8 @@ fn api_budget_status(response: *http.Response, _request: *const http.Request, ap
 
 fn api_upload_create(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
   region {
-    req := json.unmarshal_bytes<UploadRequest>(request.body) catch {
-      try send_api_error(response, 400, "invalid JSON payload")
+    req := json.unmarshal_bytes<UploadRequest>(request.body) catch err {
+      try send_json_parse_error(response, err, "invalid JSON payload")
       return
     }
     res := save_uploaded_image(req.name, req.data_base64) catch {
@@ -3300,8 +3311,8 @@ fn api_upload_open(response: *http.Response, request: *const http.Request, app: 
 
 fn api_voice_transcribe(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
   region {
-    req := json.unmarshal_bytes<VoiceTranscribeRequest>(request.body) catch {
-      try send_api_error(response, 400, "invalid JSON payload")
+    req := json.unmarshal_bytes<VoiceTranscribeRequest>(request.body) catch err {
+      try send_json_parse_error(response, err, "invalid JSON payload")
       return
     }
     res := transcribe_voice_audio(&req)
@@ -3320,8 +3331,8 @@ fn api_schedules_list(response: *http.Response, request: *const http.Request, ap
 
 fn api_schedules_create(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
   region {
-    req := json.unmarshal_bytes<CreateScheduleRequest>(request.body) catch {
-      try send_api_error(response, 400, "invalid JSON payload")
+    req := json.unmarshal_bytes<CreateScheduleRequest>(request.body) catch err {
+      try send_json_parse_error(response, err, "invalid JSON payload")
       return
     }
     if strings.trim(req.prompt).len == 0 {
@@ -3454,8 +3465,8 @@ fn api_discovery_check_updates(response: *http.Response, request: *const http.Re
 
 fn api_discovery_update(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
   region {
-    req := json.unmarshal_bytes<UpdateToolRequest>(request.body) catch {
-      try send_api_error(response, 400, "invalid JSON payload")
+    req := json.unmarshal_bytes<UpdateToolRequest>(request.body) catch err {
+      try send_json_parse_error(response, err, "invalid JSON payload")
       return
     }
     res := run_tool_update(app.eng, strings.trim(req.id))
@@ -3468,8 +3479,8 @@ fn api_discovery_update(response: *http.Response, request: *const http.Request, 
 fn api_run_workspace(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
   region {
     run_id := try http.param(request, "id")
-    req := json.unmarshal_bytes<WorkspaceMoveRequest>(request.body) catch {
-      try send_api_error(response, 400, "invalid JSON payload")
+    req := json.unmarshal_bytes<WorkspaceMoveRequest>(request.body) catch err {
+      try send_json_parse_error(response, err, "invalid JSON payload")
       return
     }
     ws := strings.trim(req.workspace)
@@ -3613,8 +3624,8 @@ fn api_runs_settle_all(response: *http.Response, request: *const http.Request, a
 fn api_run_meta(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
   region {
     run_id := try http.param(request, "id")
-    req := json.unmarshal_bytes<UpdateRunMetaRequest>(request.body) catch {
-      try send_api_error(response, 400, "invalid JSON payload")
+    req := json.unmarshal_bytes<UpdateRunMetaRequest>(request.body) catch err {
+      try send_json_parse_error(response, err, "invalid JSON payload")
       return
     }
     if !update_run_meta_db(app.eng, run_id, &req) {
@@ -3713,8 +3724,8 @@ fn api_usage_summary(response: *http.Response, request: *const http.Request, app
 fn api_run_handoff(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
   region {
     run_id := try http.param(request, "id")
-    req := json.unmarshal_bytes<HandoffRunRequest>(request.body) catch {
-      try send_api_error(response, 400, "invalid JSON payload")
+    req := json.unmarshal_bytes<HandoffRunRequest>(request.body) catch err {
+      try send_json_parse_error(response, err, "invalid JSON payload")
       return
     }
     run := get_run(app.eng, run_id) catch {
@@ -3772,8 +3783,8 @@ fn api_run_steer(response: *http.Response, request: *const http.Request, app: *S
 fn api_run_loop(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
   region {
     run_id := try http.param(request, "id")
-    req := json.unmarshal_bytes<RunLoopRequest>(request.body) catch {
-      try send_api_error(response, 400, "invalid JSON body")
+    req := json.unmarshal_bytes<RunLoopRequest>(request.body) catch err {
+      try send_json_parse_error(response, err, "invalid JSON body")
       return
     }
     if !set_run_verify_loop_db(app.eng, run_id, req.max_iters, req.command) {
@@ -3909,8 +3920,8 @@ fn api_terminals_prewarm(response: *http.Response, request: *const http.Request,
 fn api_terminals_input(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
   region {
     id := try http.param(request, "id")
-    req := json.unmarshal_bytes<TerminalInputRequest>(request.body) catch {
-      try send_api_error(response, 400, "invalid JSON payload")
+    req := json.unmarshal_bytes<TerminalInputRequest>(request.body) catch err {
+      try send_json_parse_error(response, err, "invalid JSON payload")
       return
     }
     write_terminal_input(app.eng, id, req.data) catch err {
@@ -3924,8 +3935,8 @@ fn api_terminals_input(response: *http.Response, request: *const http.Request, a
 fn api_terminals_resize(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
   region {
     id := try http.param(request, "id")
-    req := json.unmarshal_bytes<TerminalResizeRequest>(request.body) catch {
-      try send_api_error(response, 400, "invalid JSON payload")
+    req := json.unmarshal_bytes<TerminalResizeRequest>(request.body) catch err {
+      try send_json_parse_error(response, err, "invalid JSON payload")
       return
     }
     resize_terminal_session(app.eng, id, req.cols, req.rows) catch {}
@@ -3978,7 +3989,7 @@ fn api_terminals_stream_mux(response: *http.Response, request: *const http.Reque
     subs_buf: [1024]u8
     subs_raw := http.query_or(request, "subs", subs_buf[..], "") catch ""
 
-    subs := #alloc([]TerminalMuxSub, MaxTerminals)
+    subs := #alloc_many(TerminalMuxSub, MaxTerminals)
     sub_count: usize = 0
     pos: usize = 0
     for pos < subs_raw.len && sub_count < MaxTerminals {
@@ -4052,8 +4063,8 @@ fn api_terminals_stream_mux(response: *http.Response, request: *const http.Reque
       return
     }
 
-    chunk_buf := #alloc([]u8, 8192)
-    frame_buf := #alloc([]u8, 64 * KiB)
+    chunk_buf := #alloc_many(u8, 8192)
+    frame_buf := #alloc_many(u8, 64 * KiB)
     waited_once := false
 
     for {
@@ -4225,8 +4236,8 @@ fn api_terminals_stream(response: *http.Response, request: *const http.Request, 
     init_frame := try http.sse_event(init_buf[..], "ready", "", `{"ok":true}`)
     try io.write(writer, init_frame)
 
-    chunk_buf := #alloc([]u8, 8192)
-    frame_buf := #alloc([]u8, 64 * KiB)
+    chunk_buf := #alloc_many(u8, 8192)
+    frame_buf := #alloc_many(u8, 64 * KiB)
     waited_once := false
 
     for {
@@ -4376,7 +4387,7 @@ fn api_stream(response: *http.Response, request: *const http.Request, app: *Serv
     init_frame := try http.sse_event(init_buf[..], "ready", "", ready_payload)
     try io.write(writer, init_frame)
 
-    frame_buf := #alloc([]u8, 64 * KiB)
+    frame_buf := #alloc_many(u8, 64 * KiB)
 
     waited_once := false
     for {
@@ -4420,7 +4431,7 @@ fn api_stream(response: *http.Response, request: *const http.Request, app: *Serv
               }
               target_buf := frame_buf
               if encoded.len + 512 > frame_buf.len {
-                target_buf = #try_alloc([]u8, encoded.len + 512) catch {
+                target_buf = #try_alloc_many(u8, encoded.len + 512) catch {
                   cursor = ev.id
                   continue
                 }

@@ -515,8 +515,8 @@ fn api_git_sync_status(response: *http.Response, request: *const http.Request, a
 
 fn api_git_sync_action(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
   region {
-    req := json.unmarshal_bytes<GitSyncActionRequest>(request.body) catch {
-      try send_api_error(response, 400, "invalid JSON payload")
+    req := json.unmarshal_bytes<GitSyncActionRequest>(request.body) catch err {
+      try send_json_parse_error(response, err, "invalid JSON payload")
       return
     }
     dir := ""
@@ -607,8 +607,8 @@ fn api_git_sync_action(response: *http.Response, request: *const http.Request, a
 
 fn api_git_clone(response: *http.Response, request: *const http.Request, _app: *ServerApp) !io.IoErr {
   region {
-    req := json.unmarshal_bytes<GitCloneRequest>(request.body) catch {
-      try send_api_error(response, 400, "invalid JSON payload")
+    req := json.unmarshal_bytes<GitCloneRequest>(request.body) catch err {
+      try send_json_parse_error(response, err, "invalid JSON payload")
       return
     }
     clean_clone_url := strings.trim(req.url)
@@ -857,8 +857,8 @@ fn api_git_commit_diff(response: *http.Response, request: *const http.Request, a
 
 fn api_git_checkout_pr(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
   region {
-    req := json.unmarshal_bytes<GitCheckoutPrRequest>(request.body) catch {
-      try send_api_error(response, 400, "invalid JSON")
+    req := json.unmarshal_bytes<GitCheckoutPrRequest>(request.body) catch err {
+      try send_json_parse_error(response, err, "invalid JSON")
       return
     }
     dir := ""
@@ -1428,8 +1428,8 @@ fn api_prs_full(response: *http.Response, request: *const http.Request, app: *Se
     json.array_end(&w)
 
     // Linked threads, viewed files, and review guide directly from SQLite
-    viewed_paths := #alloc([]str, 256)
-    viewed_shas := #alloc([]str, 256)
+    viewed_paths := #alloc_many(str, 256)
+    viewed_shas := #alloc_many(str, 256)
     viewed_cnt: usize = 0
     guide_json := ""
 
@@ -1584,8 +1584,8 @@ fn api_prs_review_action(response: *http.Response, request: *const http.Request,
       try send_api_error(response, 400, "invalid PR number (digits only)")
       return
     }
-    req := json.unmarshal_bytes<PrCommentRequest>(request.body) catch {
-      try send_api_error(response, 400, "invalid JSON")
+    req := json.unmarshal_bytes<PrCommentRequest>(request.body) catch err {
+      try send_json_parse_error(response, err, "invalid JSON")
       return
     }
     dir := ""
@@ -1774,8 +1774,8 @@ fn api_prs_mutate(response: *http.Response, request: *const http.Request, app: *
       try send_api_error(response, 400, "invalid PR number (digits only)")
       return
     }
-    req := json.unmarshal_bytes<PrMutateRequest>(request.body) catch {
-      try send_api_error(response, 400, "invalid JSON")
+    req := json.unmarshal_bytes<PrMutateRequest>(request.body) catch err {
+      try send_json_parse_error(response, err, "invalid JSON")
       return
     }
     dir := ""
@@ -2238,8 +2238,8 @@ fn api_prs_mutate(response: *http.Response, request: *const http.Request, app: *
 
 fn api_prs_link(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
   region {
-    req := json.unmarshal_bytes<PrLinkRequest>(request.body) catch {
-      try send_api_error(response, 400, "invalid JSON")
+    req := json.unmarshal_bytes<PrLinkRequest>(request.body) catch err {
+      try send_json_parse_error(response, err, "invalid JSON")
       return
     }
     pr_num := normalize_pr_issue_num(req.pr_number)
@@ -2281,8 +2281,8 @@ fn api_prs_guide_save(response: *http.Response, request: *const http.Request, ap
       try send_api_error(response, 400, "invalid PR number (digits only)")
       return
     }
-    req := json.unmarshal_bytes<PrGuideSaveRequest>(request.body) catch {
-      try send_api_error(response, 400, "invalid JSON")
+    req := json.unmarshal_bytes<PrGuideSaveRequest>(request.body) catch err {
+      try send_json_parse_error(response, err, "invalid JSON")
       return
     }
     repo_dir := strings.trim(req.repo_dir)
@@ -2410,8 +2410,8 @@ fn api_issues_detail(response: *http.Response, request: *const http.Request, app
 
 fn api_issues_mutate(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
   region {
-    req := json.unmarshal_bytes<IssueMutateRequest>(request.body) catch {
-      try send_api_error(response, 400, "invalid JSON")
+    req := json.unmarshal_bytes<IssueMutateRequest>(request.body) catch err {
+      try send_json_parse_error(response, err, "invalid JSON")
       return
     }
     if req.action == "link" {
@@ -2598,7 +2598,7 @@ fn api_files_tree_dir(response: *http.Response, request: *const http.Request, ap
     }
 
     // Git status map (relative to root)
-    gs_map := #alloc([]TreeGitEntry, 2048)
+    gs_map := #alloc_many(TreeGitEntry, 2048)
     gs_cnt: usize = 0
     a_st: [5]str = ["-c", "core.quotepath=false", "status", "--porcelain", "-uall"]
     c_st := gpi_run_git(root, a_st[..], 512 * KiB, 5)
@@ -2661,7 +2661,7 @@ fn api_files_tree_dir(response: *http.Response, request: *const http.Request, ap
       }
     }
 
-    items := #alloc([]TreeDirItem, 1024)
+    items := #alloc_many(TreeDirItem, 1024)
     item_cnt: usize = 0
     ents := fs.list(target) catch empty_dir_entries()
     for e in ents {
@@ -2884,8 +2884,8 @@ fn gpi_safe_file_op_rename_dest(root: str, raw_rel: str) str in region {
 
 fn api_files_ops(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
   region {
-    req := json.unmarshal_bytes<FileOpRequest>(request.body) catch {
-      try send_api_error(response, 400, "invalid JSON")
+    req := json.unmarshal_bytes<FileOpRequest>(request.body) catch err {
+      try send_json_parse_error(response, err, "invalid JSON")
       return
     }
     dir := ""
@@ -3319,8 +3319,8 @@ fn gpi_run_adb(adb: str, serial: str, extra: []const str, timeout_secs: i64) Cmd
 
 fn api_devices_action(response: *http.Response, request: *const http.Request, _app: *ServerApp) !io.IoErr {
   region {
-    req := json.unmarshal_bytes<DeviceActionRequest>(request.body) catch {
-      try send_api_error(response, 400, "invalid JSON")
+    req := json.unmarshal_bytes<DeviceActionRequest>(request.body) catch err {
+      try send_json_parse_error(response, err, "invalid JSON")
       return
     }
     if req.action == "boot_avd" {
