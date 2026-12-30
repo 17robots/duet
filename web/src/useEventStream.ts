@@ -316,9 +316,10 @@ export function attachEventStream(deps: EventStreamDeps): () => void {
 
   const pendingRuns = new Set<string>();
   let flushTimer: ReturnType<typeof setTimeout> | null = null;
-  // Coalesce high-frequency streaming SSE events at ~30fps (~33ms) so 120-240Hz monitors
-  // do not burn CPU on redundant markdown re-parses while keeping token streaming butter-smooth.
-  const STREAM_FLUSH_MIN_MS = 33;
+  // Coalesce high-frequency streaming SSE events onto a display-locked ~60fps cadence (~14ms)
+  // using pure requestAnimationFrame (no setTimeout -> rAF double-hop jitter), so 60Hz displays
+  // update smoothly every frame and 120-240Hz displays stay capped at ~60fps.
+  const STREAM_FLUSH_MIN_MS = 14;
   const pendingStreamByRun = new Map<string, EventRecord[]>();
   let streamFlushRaf: number | null = null;
   let streamFlushFallbackTimer: ReturnType<typeof setTimeout> | null = null;
@@ -492,17 +493,16 @@ export function attachEventStream(deps: EventStreamDeps): () => void {
       if (typeof document !== "undefined" && document.hidden) {
         streamFlushFallbackTimer = setTimeout(flushStreamBatch, 100);
       } else {
-        const elapsed = performance.now() - lastStreamFlushAt;
-        if (elapsed >= STREAM_FLUSH_MIN_MS) {
-          streamFlushRaf = requestAnimationFrame(flushStreamBatch);
-        } else {
-          streamFlushFallbackTimer = setTimeout(() => {
-            streamFlushFallbackTimer = null;
-            if (pendingStreamByRun.size > 0 && streamFlushRaf === null) {
-              streamFlushRaf = requestAnimationFrame(flushStreamBatch);
-            }
-          }, Math.max(1, Math.ceil(STREAM_FLUSH_MIN_MS - elapsed)));
-        }
+        const onRafFlush = () => {
+          streamFlushRaf = null;
+          if (pendingStreamByRun.size === 0) return;
+          if (performance.now() - lastStreamFlushAt >= STREAM_FLUSH_MIN_MS) {
+            flushStreamBatch();
+          } else {
+            streamFlushRaf = requestAnimationFrame(onRafFlush);
+          }
+        };
+        streamFlushRaf = requestAnimationFrame(onRafFlush);
       }
     }
   };
@@ -1216,10 +1216,14 @@ export function attachEventStream(deps: EventStreamDeps): () => void {
               upd = { ...cur, status: "running", updated_at: ts };
             }
           } else if (ev.kind === "run_settled") {
+            const nextNote = ev.text || cur.settle_note;
+            if (cur.archived && (cur.settled_at ?? 0) > 0 && cur.settle_note === nextNote) {
+              return prev;
+            }
             upd = {
               ...cur,
               archived: true,
-              settle_note: ev.text || cur.settle_note,
+              settle_note: nextNote,
               settled_at: ts,
               updated_at: ts,
             };

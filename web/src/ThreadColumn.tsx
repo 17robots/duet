@@ -455,6 +455,7 @@ export function ThreadPane(props: ThreadPaneProps) {
   const [composerMode, setComposerMode] = createSignal(props.detail.run.interaction_mode || "default");
 
   let loadedDraftRunId = props.detail.run.id;
+  let hadSavedDraft = Boolean(initialDraft.text.trim() || initialDraft.tags.length > 0);
   let draftSaveTimer: number | null = null;
   let pendingDraftKey = "";
   let pendingDraftVal = "";
@@ -469,9 +470,16 @@ export function ThreadPane(props: ThreadPaneProps) {
     const val = pendingDraftVal;
     pendingDraftKey = "";
     pendingDraftVal = "";
+    const nonEmpty = Boolean(val.trim());
+    if (!nonEmpty && !hadSavedDraft) return;
     try {
-      if (val.trim()) localStorage.setItem(key, val);
-      else localStorage.removeItem(key);
+      if (nonEmpty) {
+        localStorage.setItem(key, val);
+        hadSavedDraft = true;
+      } else {
+        localStorage.removeItem(key);
+        hadSavedDraft = false;
+      }
     } catch {}
   };
 
@@ -636,6 +644,7 @@ export function ThreadPane(props: ThreadPaneProps) {
         flushPendingDraft();
         loadedDraftRunId = id;
         const restored = loadSavedDraft(id);
+        hadSavedDraft = Boolean(restored.text.trim() || restored.tags.length > 0);
         setComposerTags(restored.tags);
         setOptimisticMsg(null);
         setReplyingTo(null);
@@ -800,13 +809,54 @@ export function ThreadPane(props: ThreadPaneProps) {
     requestAnimationFrame(focusHeadingEl);
   };
 
+  let headingCacheRunId = "";
+  const stepHeadingCache = new Map<string, { len: number; headings: StepHeadingItem[] }>();
+  let prevHeadingsMap = new Map<string, StepHeadingItem[]>();
   const stepHeadingsById = createMemo(() => {
-    const map = new Map<string, StepHeadingItem[]>();
-    for (const s of steps()) {
-      if (!s.output || s.output.indexOf("##") === -1) continue;
-      const hs = extractStepHeadings(s.output);
-      if (hs.length > 0) map.set(s.step_id, hs);
+    const rid = run().id;
+    if (rid !== headingCacheRunId) {
+      headingCacheRunId = rid;
+      stepHeadingCache.clear();
+      prevHeadingsMap = new Map();
     }
+    const list = steps();
+    const map = new Map<string, StepHeadingItem[]>();
+    let anyChanged = false;
+    for (let i = 0; i < list.length; i++) {
+      const s = list[i];
+      const out = s.output || "";
+      const outLen = out.length;
+      const cached = stepHeadingCache.get(s.step_id);
+      let hs: StepHeadingItem[];
+      if (cached && cached.len === outLen) {
+        hs = cached.headings;
+      } else if (cached && outLen > cached.len) {
+        // On pure streaming appends, skip full heading rescan unless the new delta could complete or start a heading
+        const delta = out.slice(Math.max(0, cached.len - 4));
+        if (delta.includes("#") || (delta.includes("\n") && out.includes("##"))) {
+          hs = out.includes("##") ? extractStepHeadings(out) : [];
+        } else {
+          hs = cached.headings;
+        }
+        cached.len = outLen;
+        if (hs !== cached.headings) {
+          cached.headings = hs;
+          anyChanged = true;
+        }
+      } else {
+        hs = outLen > 0 && out.includes("##") ? extractStepHeadings(out) : [];
+        stepHeadingCache.set(s.step_id, { len: outLen, headings: hs });
+        anyChanged = true;
+      }
+      if (hs.length > 0) {
+        map.set(s.step_id, hs);
+        if (prevHeadingsMap.get(s.step_id) !== hs) anyChanged = true;
+      }
+    }
+    if (!anyChanged && map.size === prevHeadingsMap.size) {
+      return prevHeadingsMap;
+    }
+    prevHeadingsMap = map;
     return map;
   });
 
@@ -830,8 +880,9 @@ export function ThreadPane(props: ThreadPaneProps) {
   );
 
   onCleanup(() => {
-    userHighlightOwners.delete(highlightOwnerToken);
-    syncUserHighlightsCss();
+    if (userHighlightOwners.delete(highlightOwnerToken)) {
+      syncUserHighlightsCss();
+    }
   });
 
   // Accept structured context chips / review batches dispatched from Terminal or Diff panes
@@ -1395,17 +1446,27 @@ export function ThreadPane(props: ThreadPaneProps) {
   const pinStreamToBottom = () => {
     if (!streamRef || isInactive() || !stickBottom()) return;
     if (performance.now() < userScrollIntentUntil) return;
+    if (pinBottomRaf !== null) {
+      cancelAnimationFrame(pinBottomRaf);
+      pinBottomRaf = null;
+    }
     // If a followBottom spring glide is scheduled or running, let it smoothly chase
     // the growing scrollHeight instead of snapping abruptly.
     if (pendingGlideRaf !== null || isSpringScrolling(streamRef, "top")) {
       lastObservedScrollHeight = streamRef.scrollHeight;
       return;
     }
+    const sh = streamRef.scrollHeight;
+    const ch = streamRef.clientHeight;
+    const targetTop = Math.max(0, sh - ch);
+    if (Math.abs(streamRef.scrollTop - targetTop) <= 1 && sh === lastObservedScrollHeight) {
+      return;
+    }
     programmaticScrollUntil = performance.now() + 200;
-    streamRef.scrollTop = streamRef.scrollHeight;
-    lastProgrammaticScrollTop = streamRef.scrollTop;
-    lastObservedScrollTop = streamRef.scrollTop;
-    lastObservedScrollHeight = streamRef.scrollHeight;
+    streamRef.scrollTop = targetTop;
+    lastProgrammaticScrollTop = targetTop;
+    lastObservedScrollTop = targetTop;
+    lastObservedScrollHeight = sh;
   };
   const schedulePinBottom = () => {
     if (
@@ -1541,7 +1602,7 @@ export function ThreadPane(props: ThreadPaneProps) {
   // PERF-2: narrow memos to avoid scanning full steps() array per turn inside <For each={displayedSteps()}>
   const firstStepProvider = createMemo(() => steps()[0]?.provider || props.defaultProvider);
   const unreadStepId = createMemo(() =>
-    resolveUnreadDividerStepId(steps(), props.unreadStartIndex, savedLastSeenStepId()),
+    resolveUnreadDividerStepId(stepTickMetaMemo(), props.unreadStartIndex, savedLastSeenStepId()),
   );
 
   const displayedSteps = createMemo(() => {
@@ -1554,13 +1615,26 @@ export function ThreadPane(props: ThreadPaneProps) {
     return list.slice(list.length - lim);
   });
 
+  // Structurally-equal ID list of displayed turns so CSS.highlights painting never re-runs on pure streaming tokens.
+  const displayedStepIdsMemo = createMemo<string[]>(
+    () => displayedSteps().map((s) => s.step_id),
+    {
+      equals: (a, b) => {
+        if (a.length !== b.length) return false;
+        for (let i = 0; i < a.length; i++) if (a[i] !== b[i]) return false;
+        return true;
+      },
+    },
+  );
+
   // Paint persistent reader highlights using CSS Custom Highlight API (zero Solid DOM mutation)
   createEffect(
-    () => [threadHighlights(), displayedSteps(), props.overviewMode] as const,
-    ([hlList, _visible, overview]) => {
+    () => [threadHighlights(), displayedStepIdsMemo(), props.overviewMode] as const,
+    ([hlList, _visibleIds, overview]) => {
       if (overview || !streamRef || hlList.length === 0) {
-        userHighlightOwners.delete(highlightOwnerToken);
-        syncUserHighlightsCss();
+        if (userHighlightOwners.delete(highlightOwnerToken)) {
+          syncUserHighlightsCss();
+        }
         return;
       }
       const raf = requestAnimationFrame(() => {
@@ -2327,7 +2401,7 @@ export function ThreadPane(props: ThreadPaneProps) {
       run().status === "running" ||
       run().status === "waiting_approval" ||
       run().status === "waiting_input" ||
-      steps().some((s) => s.status === "running" || s.status === "pending"),
+      stepTickMetaMemo().some((s) => s.status === "running" || s.status === "pending"),
   );
 
   // Calm multi-turn reading: keep normal quick/import chats free of workflow step chrome

@@ -182,27 +182,80 @@ export interface DetachedTerminalInstance {
 
 const MAX_DETACHED_TERMINALS = 6;
 const detachedTerminals = new Map<string, DetachedTerminalInstance>();
+const disposingTerminals = new Set<string>();
+
+/**
+ * Schedule heavy XTerm/WebGL2 disposal right after the next paint frame so closing a
+ * terminal pane/tab removes it from screen on frame 0 without blocking WebKitGTK/Mesa.
+ * Falls back synchronously in headless/unit-test environments without requestAnimationFrame.
+ */
+export function scheduleTerminalDispose(fn: () => void): void {
+  if (typeof window !== "undefined" && typeof window.requestAnimationFrame === "function") {
+    window.requestAnimationFrame(() => {
+      window.setTimeout(() => {
+        try {
+          fn();
+        } catch {}
+      }, 0);
+    });
+    return;
+  }
+  try {
+    fn();
+  } catch {}
+}
+
+export function markTerminalDisposing(termId: string): void {
+  if (!termId) return;
+  disposingTerminals.add(termId);
+  const existing = detachedTerminals.get(termId);
+  if (existing) {
+    detachedTerminals.delete(termId);
+    disposingTerminals.delete(termId);
+    if (existing.containerEl.parentNode) {
+      existing.containerEl.parentNode.removeChild(existing.containerEl);
+    }
+    scheduleTerminalDispose(() => existing.dispose());
+  }
+}
+
+export function isTerminalDisposing(termId: string): boolean {
+  return Boolean(termId && disposingTerminals.has(termId));
+}
+
+export function clearTerminalDisposing(termId: string): void {
+  if (termId) disposingTerminals.delete(termId);
+}
 
 export function stashDetachedTerminal(termId: string, entry: DetachedTerminalInstance): void {
   if (!termId) {
-    entry.dispose();
+    if (entry.containerEl.parentNode) {
+      entry.containerEl.parentNode.removeChild(entry.containerEl);
+    }
+    scheduleTerminalDispose(() => entry.dispose());
+    return;
+  }
+  if (disposingTerminals.has(termId)) {
+    disposingTerminals.delete(termId);
+    if (entry.containerEl.parentNode) {
+      entry.containerEl.parentNode.removeChild(entry.containerEl);
+    }
+    scheduleTerminalDispose(() => entry.dispose());
     return;
   }
   const existing = detachedTerminals.get(termId);
   if (existing && existing !== entry) {
-    try {
-      existing.dispose();
-    } catch {}
     detachedTerminals.delete(termId);
+    scheduleTerminalDispose(() => existing.dispose());
   }
   if (detachedTerminals.size >= MAX_DETACHED_TERMINALS) {
     const oldestKey = detachedTerminals.keys().next().value;
     if (oldestKey !== undefined) {
       const oldest = detachedTerminals.get(oldestKey);
       detachedTerminals.delete(oldestKey);
-      try {
-        oldest?.dispose();
-      } catch {}
+      if (oldest) {
+        scheduleTerminalDispose(() => oldest.dispose());
+      }
     }
   }
   // Remove from DOM while preserving all internal xterm nodes & buffer
@@ -213,6 +266,7 @@ export function stashDetachedTerminal(termId: string, entry: DetachedTerminalIns
 }
 
 export function takeDetachedTerminal(termId: string): DetachedTerminalInstance | null {
+  disposingTerminals.delete(termId);
   const entry = detachedTerminals.get(termId);
   if (!entry) return null;
   detachedTerminals.delete(termId);
@@ -220,6 +274,7 @@ export function takeDetachedTerminal(termId: string): DetachedTerminalInstance |
 }
 
 export function disposeDetachedTerminal(termId: string): void {
+  disposingTerminals.delete(termId);
   const entry = detachedTerminals.get(termId);
   if (!entry) return;
   detachedTerminals.delete(termId);
@@ -229,6 +284,7 @@ export function disposeDetachedTerminal(termId: string): void {
 }
 
 export function disposeAllDetachedTerminals(): void {
+  disposingTerminals.clear();
   for (const entry of detachedTerminals.values()) {
     try {
       entry.dispose();

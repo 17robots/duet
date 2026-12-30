@@ -24,7 +24,14 @@ import {
   IconWrapText,
 } from "./icons";
 import { InlinePrCard, type PrReference, openInExternalBrowser, parsePrUrl, prCacheKey } from "./PrCard";
-import { patchStreamingDom, proseRawNeedsDomPass, stabilizeStreamingMarkdown } from "./streamingMarkdown";
+import {
+  patchStreamingDom,
+  proseRawNeedsDomPass,
+  splitSegmentsIncremental,
+  stabilizeStreamingMarkdown,
+  type IncrementalSplitState,
+  type MarkdownSegment,
+} from "./streamingMarkdown";
 import type { LabRunResponse } from "./types";
 
 const HtmlRenderCard = lazy(() => import("./HtmlRenderCard"), { export: "HtmlRenderCard" });
@@ -123,9 +130,7 @@ marked.setOptions({
   breaks: true,
 });
 
-type Segment =
-  | { kind: "markdown"; text: string }
-  | { kind: "code"; lang: string; text: string; closed: boolean };
+type Segment = MarkdownSegment;
 
 const MAX_SEGMENTS_CACHE = 400;
 const segmentsCache = new Map<string, Segment[]>();
@@ -136,86 +141,15 @@ const segmentsCache = new Map<string, Segment[]>();
  * as reactive Solid components without clobbering state during live streaming.
  */
 function splitSegments(source: string, skipCache = false): Segment[] {
-  const cached = segmentsCache.get(source);
-  if (cached) {
-    segmentsCache.delete(source);
-    segmentsCache.set(source, cached);
-    return cached;
-  }
-  const lines = source.replace(/\r\n/g, "\n").split("\n");
-  const out: Segment[] = [];
-  let prose: string[] = [];
-  let i = 0;
-
-  const flushProse = () => {
-    if (prose.length === 0) return;
-    // Split completed top-level paragraphs on blank lines so during live streaming
-    // every finished paragraph hits proseHtmlCache in O(1) while only the final
-    // growing paragraph re-parses (eliminates O(N^2) marked + DOMPurify work).
-    let chunk: string[] = [];
-    let inMathBlock = false;
-    const emitChunk = () => {
-      const joined = chunk.join("\n").trim();
-      if (joined.length > 0) {
-        out.push({ kind: "markdown", text: joined });
-      }
-      chunk = [];
-    };
-    for (let j = 0; j < prose.length; j++) {
-      const line = prose[j];
-      const trimmed = line.trim();
-      if (trimmed.startsWith("$$")) {
-        // Toggle math block if $$ opens/closes on its own line (not single-line $$...$$)
-        const endsWithDouble = trimmed.length > 2 && trimmed.endsWith("$$");
-        if (!endsWithDouble) {
-          inMathBlock = !inMathBlock;
-        }
-      }
-      if (!inMathBlock && trimmed.length === 0) {
-        // Keep loose lists/indented continuations inside the same markdown block
-        let k = j + 1;
-        while (k < prose.length && prose[k].trim().length === 0) k++;
-        const nextLine = k < prose.length ? prose[k] : "";
-        const continuesList = /^(\s*(?:[-*+]|\d+\.)\s|\s{2,})/.test(nextLine);
-        if (!continuesList && chunk.length > 0) {
-          emitChunk();
-          j = k - 1;
-          continue;
-        }
-      }
-      chunk.push(line);
+  if (!skipCache) {
+    const cached = segmentsCache.get(source);
+    if (cached) {
+      segmentsCache.delete(source);
+      segmentsCache.set(source, cached);
+      return cached;
     }
-    emitChunk();
-    prose = [];
-  };
-
-  while (i < lines.length) {
-    const openMatch = lines[i].match(/^(\s*)(`{3,}|~{3,})\s*([^\s`]*)\s*$/);
-    if (openMatch) {
-      flushProse();
-      const fenceChar = openMatch[2][0];
-      const fenceLen = openMatch[2].length;
-      const lang = (openMatch[3] || "").toLowerCase();
-      const codeLines: string[] = [];
-      let closed = false;
-      i += 1;
-      while (i < lines.length) {
-        const closeMatch = lines[i].match(/^\s*(`{3,}|~{3,})\s*$/);
-        if (closeMatch && closeMatch[1][0] === fenceChar && closeMatch[1].length >= fenceLen) {
-          closed = true;
-          i += 1;
-          break;
-        }
-        codeLines.push(lines[i]);
-        i += 1;
-      }
-      out.push({ kind: "code", lang, text: codeLines.join("\n"), closed });
-      continue;
-    }
-    prose.push(lines[i]);
-    i += 1;
   }
-  flushProse();
+  const out = splitSegmentsIncremental(source).segments;
   // Only cache reasonably sized completed/reusable sources so fast streaming doesn't churn the LRU
   if (!skipCache && source.length <= 24576) {
     if (segmentsCache.size >= MAX_SEGMENTS_CACHE) {
@@ -875,20 +809,23 @@ function renderProseHtml(
   imageBaseDir = "",
 ): string {
   const mathOn = isMathEnabled();
-  const hasImageSyntax = md.includes("![") || /<img\b/i.test(md);
-  const dirKey = hasImageSyntax ? imageBaseDir : "";
-  const key =
-    (linkifyFiles ? "1" : "0") +
-    (linkifyThreads ? "1" : "0") +
-    (mathOn ? "1:" : "0:") +
-    dirKey +
-    ":" +
-    md;
-  const cached = proseHtmlCache.get(key);
-  if (cached !== undefined) {
-    proseHtmlCache.delete(key);
-    proseHtmlCache.set(key, cached);
-    return cached;
+  let key = "";
+  if (!skipCache) {
+    const hasImageSyntax = md.includes("![") || (md.includes("<") && /<img\b/i.test(md));
+    const dirKey = hasImageSyntax ? imageBaseDir : "";
+    key =
+      (linkifyFiles ? "1" : "0") +
+      (linkifyThreads ? "1" : "0") +
+      (mathOn ? "1:" : "0:") +
+      dirKey +
+      ":" +
+      md;
+    const cached = proseHtmlCache.get(key);
+    if (cached !== undefined) {
+      proseHtmlCache.delete(key);
+      proseHtmlCache.set(key, cached);
+      return cached;
+    }
   }
 
   const { text: mdWithMathTokens, tokens: mathTokens, pending: mathPending } = mathOn
@@ -921,7 +858,7 @@ function renderProseHtml(
   const linkTokens = new Map<string, TrustedLinkToken>();
   let linkSeq = 0;
 
-  if (linkifyFiles || linkifyThreads) {
+  if ((linkifyFiles || linkifyThreads) && raw.includes("<a")) {
     raw = raw.replace(
       /<a\s+[^>]*href="([^"]+)"[^>]*>([\s\S]*?)<\/a>/gi,
       (full, rawHref: string, inner: string) => {
@@ -974,7 +911,7 @@ function renderProseHtml(
 
   // Fast-path: when raw HTML contains no tags/tokens needing DOM post-processing,
   // sanitize directly to a string (skipping DOM fragment + TreeWalker + querySelectorAll passes).
-  const needsDomPass = proseRawNeedsDomPass(raw, mathTokens.size > 0, linkTokens.size > 0);
+  const needsDomPass = proseRawNeedsDomPass(raw, mathTokens.size > 0, linkTokens.size > 0, linkifyFiles);
   if (!needsDomPass) {
     const cleanHtml = DOMPurify.sanitize(raw, sanitizeCfg) as string;
     if (!effectiveSkipCache && md.length <= 24576) {
@@ -2540,6 +2477,7 @@ function ProseSegment(props: {
         patchStreamingDom(root, nextHtml);
         lastAppliedHtml = nextHtml;
       }
+      if (!nextHtml.includes("data-auth-src")) return;
       const mediaEls = Array.from(
         root.querySelectorAll<HTMLImageElement | HTMLVideoElement | HTMLAudioElement>(
           "img[data-auth-src], video[data-auth-src], audio[data-auth-src]",
@@ -2639,11 +2577,30 @@ export function RichText(props: {
   const [sourceCopied, setSourceCopied] = createSignal(false);
   const [expandedTable, setExpandedTable] = createSignal<FullscreenTableData | null>(null);
 
-  // Structural sharing across streaming chunks so unchanged completed paragraphs,
-  // code blocks, SVGs, and Mermaid diagrams retain identical Segment object references
-  // and do zero reactive work during 30Hz token streaming.
+  // Incremental tail-only splitting + structural sharing across streaming chunks so
+  // completed paragraphs, code blocks, SVGs, and Mermaid diagrams retain identical
+  // Segment object references and do zero O(N) re-scanning during 60Hz token streaming.
+  let incrSplitState: IncrementalSplitState | null = null;
   const segments = createMemo<Segment[]>((prev) => {
-    const next = splitSegments(props.text, Boolean(props.streaming));
+    const txt = props.text;
+    const isStreaming = Boolean(props.streaming);
+    if (isStreaming || incrSplitState) {
+      const nextState = splitSegmentsIncremental(txt, incrSplitState);
+      incrSplitState = isStreaming ? nextState : null;
+      const next = nextState.segments;
+      if (prev && prev.length === next.length) {
+        let same = true;
+        for (let i = 0; i < next.length; i++) {
+          if (prev[i] !== next[i]) {
+            same = false;
+            break;
+          }
+        }
+        if (same) return prev;
+      }
+      return next;
+    }
+    const next = splitSegments(txt, false);
     if (!prev || prev.length === 0) return next;
     let allSame = prev.length === next.length;
     for (let i = 0; i < next.length; i++) {

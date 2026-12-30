@@ -6,16 +6,20 @@ import { terminalStreamHub, type TerminalSubscriptionHandle } from "./terminalSt
 import {
   attachWebglRenderer,
   clearInitialPtySize,
+  clearTerminalDisposing,
   clearWebglRendererAtlas,
   detachWebglRenderer,
   disposeDetachedTerminal,
   getCachedCellMetrics,
   getLoadedXterm,
   hasWebglRenderer,
+  isTerminalDisposing,
   loadSearchAddon,
   loadXterm,
+  markTerminalDisposing,
   peekInitialPtySize,
   preloadXtermRuntime,
+  scheduleTerminalDispose,
   setCachedCellMetrics,
   stashDetachedTerminal,
   takeDetachedTerminal,
@@ -987,7 +991,8 @@ function TerminalSlot(props: {
             activeSub = null;
             termInstance = null;
             searchInstance = null;
-            if (!props.split.exited && !exitedInSession) {
+            const shouldDestroy = props.split.exited || exitedInSession || isTerminalDisposing(termId);
+            if (!shouldDestroy) {
               // Keep WebGL2 renderer & glyph atlas warm inside the bounded 4-context LRU pool so
               // reopening this terminal reattaches in <1ms with zero shader/atlas rebuild.
               term.options.cursorBlink = false;
@@ -1012,11 +1017,16 @@ function TerminalSlot(props: {
                 },
               });
             } else {
-              detachWebglRenderer(termId);
-              term.dispose();
+              clearTerminalDisposing(termId);
               if (containerEl.parentNode) {
                 containerEl.parentNode.removeChild(containerEl);
               }
+              scheduleTerminalDispose(() => {
+                detachWebglRenderer(termId);
+                try {
+                  term.dispose();
+                } catch {}
+              });
             }
           };
         };
@@ -1521,9 +1531,8 @@ function TerminalSurfaceCore(props: TerminalSurfaceCoreProps) {
         void api.closeTerminal(nextInfo.id).catch(() => {});
         return;
       }
+      markTerminalDisposing(oldId);
       props.onStateChange(replaceTerminalInState(props.state, oldId, nextInfo));
-      disposeDetachedTerminal(oldId);
-      queueMicrotask(() => disposeDetachedTerminal(oldId));
       void api.closeTerminal(oldId).catch(() => {});
       focusActiveTerminal();
     } catch (err) {
@@ -1544,9 +1553,11 @@ function TerminalSurfaceCore(props: TerminalSurfaceCoreProps) {
   const finalizeCloseTab = (tabId: string) => {
     setConfirmClose(null);
     const res = closeTabGroup(props.state, tabId);
+    for (const id of res.closedTermIds) {
+      markTerminalDisposing(id);
+    }
     props.onStateChange(res.next);
     for (const id of res.closedTermIds) {
-      disposeDetachedTerminal(id);
       void api.closeTerminal(id).catch(() => {});
     }
     if (res.next.tabs.length === 0) {
@@ -1560,9 +1571,11 @@ function TerminalSurfaceCore(props: TerminalSurfaceCoreProps) {
     setConfirmClose(null);
     const res = closeSplitInTab(props.state, tabId, termId);
     if (res.closedTermIds.length === 0) return;
+    for (const id of res.closedTermIds) {
+      markTerminalDisposing(id);
+    }
     props.onStateChange(res.next);
     for (const id of res.closedTermIds) {
-      disposeDetachedTerminal(id);
       void api.closeTerminal(id).catch(() => {});
     }
     if (res.next.tabs.length === 0) {

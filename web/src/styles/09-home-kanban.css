@@ -1315,7 +1315,7 @@
   background: rgba(0, 0, 0, 0.24);
   opacity: 0;
   pointer-events: none;
-  transition: opacity 240ms var(--ease);
+  transition: opacity 115ms ease-out;
 }
 
 .kb-peek-scrim.is-animating {
@@ -1324,6 +1324,7 @@
 
 .kb-peek-scrim.is-open {
   opacity: 1;
+  transition: opacity 180ms var(--ease);
 }
 
 [data-theme="paper"] .kb-peek-scrim {
@@ -1379,8 +1380,8 @@
   opacity: 0;
   pointer-events: none;
   transition:
-    transform 200ms cubic-bezier(0.32, 0, 0.67, 0),
-    opacity 150ms ease-out;
+    transform 115ms cubic-bezier(0.22, 1, 0.36, 1),
+    opacity 95ms ease-out;
 }
 
 .kb-peek-drawer.is-resizing {
@@ -1674,6 +1675,17 @@
   min-height: 36px;
   padding-top: 4px;
   padding-bottom: 4px;
+}
+
+.kb-peek-pane-companion.is-term-companion .terminal-pane {
+  border: 0;
+  border-radius: 0;
+  box-shadow: none;
+}
+
+.kb-peek-drawer .t3-term-bar {
+  min-height: 36px;
+  height: 36px;
 }
 
 .kb-draft-ws-stage {

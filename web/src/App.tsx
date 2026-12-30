@@ -3,6 +3,7 @@ import { PaneErrorBoundary } from "./PaneErrorBoundary";
 import { api, setApiTarget } from "./api";
 import {
   IconBranch,
+  IconClose,
   IconFolder,
   IconGrid,
   IconHome,
@@ -150,8 +151,8 @@ const ImagePane = lazy(() => import("./ImagePane"), { export: "ImagePane" });
 const PrPane = lazy(() => import("./PrPane"), { export: "PrPane" });
 import {
   disposeAllDetachedTerminals,
-  disposeDetachedTerminal,
   getAnyCachedCellMetrics,
+  markTerminalDisposing,
   preloadXtermRuntime,
   recordInitialPtySize,
 } from "./xtermRuntime";
@@ -1087,30 +1088,25 @@ function AppMain() {
     if (paneId.startsWith("term-pending-") || paneId.startsWith("__term_pending__:")) return;
     const surface = terminalSurfaces()[paneId];
     const idsToDispose = surface ? collectSurfaceTerminalIds(surface) : [paneId];
+    // Mark all terminal IDs as disposing BEFORE unmounting so TerminalSlot skips redundant
+    // LRU stashing and schedules heavy WebGL2/xterm.dispose() right after the close frame paints.
+    for (const tid of idsToDispose) {
+      markTerminalDisposing(tid);
+      void api.closeTerminal(tid).catch(() => {});
+    }
     if (surface) {
-      for (const tid of idsToDispose) {
-        disposeDetachedTerminal(tid);
-        void api.closeTerminal(tid).catch(() => {});
-      }
       setTerminalSurfaces((prev) => {
         if (!(paneId in prev)) return prev;
         const next = { ...prev };
         delete next[paneId];
         return next;
       });
-    } else {
-      disposeDetachedTerminal(paneId);
-      void api.closeTerminal(paneId).catch(() => {});
     }
     setTerminalsMap((prev) => {
       if (!(paneId in prev)) return prev;
       const next = { ...prev };
       delete next[paneId];
       return next;
-    });
-    // Ensure any TerminalSlot that stashed itself during reactive unmount is immediately disposed.
-    queueMicrotask(() => {
-      for (const tid of idsToDispose) disposeDetachedTerminal(tid);
     });
   };
   const closeAllActiveHostTerminals = () => {
@@ -7283,6 +7279,52 @@ function AppMain() {
     focusColumn(newColId, ws);
   };
 
+  const pendingArchiveSeqByRun = new Map<string, number>();
+  let nextArchiveSeq = 0;
+
+  const cancelPendingArchive = (runId: string) => {
+    if (runId) pendingArchiveSeqByRun.delete(runId);
+  };
+
+  const applyOptimisticRunArchive = (runId: string) => {
+    const now = Date.now();
+    setRuns((prev) => {
+      const idx = prev.findIndex((r) => r.id === runId);
+      if (idx < 0) return prev;
+      const cur = prev[idx];
+      if (cur.archived && (cur.settled_at ?? 0) > 0) return prev;
+      const copy = prev.slice();
+      copy[idx] = { ...cur, archived: true, settled_at: cur.settled_at || now };
+      return copy;
+    });
+  };
+
+  const removeRunFromAllWorkspaceColumns = (
+    prev: Record<string, StripColumn[]>,
+    targetId: string,
+  ): Record<string, StripColumn[]> => {
+    let anyChanged = false;
+    const next: Record<string, StripColumn[]> = { ...prev };
+    for (const [k, cols] of Object.entries(prev)) {
+      let wsChanged = false;
+      const filtered: StripColumn[] = [];
+      for (const c of cols) {
+        if (!c.runIds.includes(targetId)) {
+          filtered.push(c);
+          continue;
+        }
+        wsChanged = true;
+        anyChanged = true;
+        const rem = c.runIds.filter((id) => id !== targetId);
+        if (rem.length > 0) {
+          filtered.push({ ...c, runIds: rem, activePane: 0 });
+        }
+      }
+      if (wsChanged) next[k] = filtered;
+    }
+    return anyChanged ? next : prev;
+  };
+
   const reopenLastClosed = () => {
     const stack = closedHistory();
     if (stack.length === 0) {
@@ -7295,8 +7337,15 @@ function AppMain() {
     if (entry.kind === "draft" && entry.draft) {
       setDrafts((prev) => ({ ...prev, [entry.id]: entry.draft! }));
     } else if (entry.kind === "run") {
+      cancelPendingArchive(entry.id);
       void api.unarchiveRun(entry.id).catch(() => {});
-      setRuns((prev) => prev.map((r) => (r.id === entry.id ? { ...r, archived: false, settled_at: 0 } : r)));
+      setRuns((prev) => {
+        const idx = prev.findIndex((r) => r.id === entry.id);
+        if (idx < 0) return prev;
+        const copy = prev.slice();
+        copy[idx] = { ...copy[idx], archived: false, settled_at: 0 };
+        return copy;
+      });
       void ensureRunDetail(entry.id);
     }
     const newColId = makeColId();
@@ -7454,10 +7503,18 @@ function AppMain() {
   });
 
   const closePane = (colId: string, runId: string, ws = activeWorkspace()) => {
+    // Blur focused input inside the closing column before unmount so WebKitGTK never stalls IM focus.
+    const closingEl = colElementRefs.get(colId);
+    const activeEl = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    if (activeEl && closingEl?.contains(activeEl)) {
+      activeEl.blur();
+    }
+
     const wsCols = columnsByWs()[ws] ?? [];
     const colIdx = Math.max(0, wsCols.findIndex((c) => c.id === colId));
     const colWidth = wsCols[colIdx]?.width ?? appearance().defaultChatWidth;
     let closedEntry: ClosedPaneEntry | null = null;
+    let archiveRunId = "";
 
     if (runId.startsWith("draft-")) {
       const d = drafts()[runId];
@@ -7473,6 +7530,7 @@ function AppMain() {
         };
       }
       setDrafts((prev) => {
+        if (!(runId in prev)) return prev;
         const next = { ...prev };
         delete next[runId];
         return next;
@@ -7482,6 +7540,7 @@ function AppMain() {
       pruneBoardCompanionById(runId);
     } else if (runId.startsWith("files-")) {
       setFilesPanesMap((prev) => {
+        if (!(runId in prev)) return prev;
         const next = { ...prev };
         delete next[runId];
         return next;
@@ -7489,6 +7548,7 @@ function AppMain() {
       pruneBoardCompanionById(runId);
     } else if (runId.startsWith("diff-")) {
       setDiffPanesMap((prev) => {
+        if (!(runId in prev)) return prev;
         const next = { ...prev };
         delete next[runId];
         return next;
@@ -7496,18 +7556,21 @@ function AppMain() {
       pruneBoardCompanionById(runId);
     } else if (runId.startsWith("pr-")) {
       setPrPanesMap((prev) => {
+        if (!(runId in prev)) return prev;
         const next = { ...prev };
         delete next[runId];
         return next;
       });
     } else if (runId.startsWith("preview-")) {
       setPreviewPanesMap((prev) => {
+        if (!(runId in prev)) return prev;
         const next = { ...prev };
         delete next[runId];
         return next;
       });
     } else if (runId.startsWith("img-")) {
       setImagePanesMap((prev) => {
+        if (!(runId in prev)) return prev;
         const next = { ...prev };
         delete next[runId];
         return next;
@@ -7528,28 +7591,12 @@ function AppMain() {
         width: colWidth,
       };
       markRunRead(runId);
-      // Archive real threads cleanly on the backend so closing stays persisted across reloads
-      // while remaining searchable and reopenable in Cmd+K!
-      void api.archiveRun(runId).catch(() => {});
-      setRuns((prev) => prev.map((r) => (r.id === runId ? { ...r, archived: true } : r)));
+      archiveRunId = runId;
     }
     setColumnsByWs((prev) => {
       if (colId.startsWith("live-")) {
         // Also remove the closed/archived run from its home project workspace strip so no ghost column remains
-        let changed = false;
-        const next: Record<string, StripColumn[]> = { ...prev };
-        for (const [k, cols] of Object.entries(prev)) {
-          const filtered = cols
-            .map((c) => {
-              if (!c.runIds.includes(runId)) return c;
-              changed = true;
-              const rem = c.runIds.filter((id) => id !== runId);
-              return rem.length > 0 ? { ...c, runIds: rem, activePane: 0 } : null;
-            })
-            .filter((c): c is StripColumn => c !== null);
-          if (changed) next[k] = filtered;
-        }
-        return changed ? next : prev;
+        return removeRunFromAllWorkspaceColumns(prev, runId);
       }
       const list = [...(prev[ws] ?? [])];
       const idx = list.findIndex((c) => c.id === colId);
@@ -7564,6 +7611,18 @@ function AppMain() {
       }
       return { ...prev, [ws]: list };
     });
+    if (archiveRunId) {
+      // Archive real threads on the backend and update the global runs list on the next animation frame
+      // so the closing column disappears on frame 0 without blocking paint on sidebar/board recomputes.
+      const seq = ++nextArchiveSeq;
+      pendingArchiveSeqByRun.set(archiveRunId, seq);
+      void api.archiveRun(archiveRunId).catch(() => {});
+      requestAnimationFrame(() => {
+        if (pendingArchiveSeqByRun.get(archiveRunId) !== seq) return;
+        pendingArchiveSeqByRun.delete(archiveRunId);
+        applyOptimisticRunArchive(archiveRunId);
+      });
+    }
     if (closedEntry) {
       setClosedHistory((prev) => [closedEntry!, ...prev].slice(0, 15));
       showToast(`Closed "${closedEntry.title}"`, {
@@ -8717,7 +8776,7 @@ function AppMain() {
     if (boardPeekCompanion()?.id === compId) {
       releaseBoardPeekFocus("companion");
       setBoardPeekCompanion(null);
-      focusBoardPeekSlot("parent");
+      setBoardPeekFocusSlot("parent");
     }
     if (kind === "side_draft") {
       discardBoardDraft(compId);
@@ -8727,6 +8786,7 @@ function AppMain() {
       setBoardAttachedCompanions((prev) => {
         const list = (prev[parentId] ?? []).filter((x) => x.id !== compId);
         if (list.length === 0) {
+          if (!(parentId in prev)) return prev;
           const next = { ...prev };
           delete next[parentId];
           return next;
@@ -8735,36 +8795,31 @@ function AppMain() {
       });
       if (kind === "term") {
         closeTerminalPaneSessions(compId);
-        setColumnsByWs((prev) => {
-          let changed = false;
-          const next: Record<string, StripColumn[]> = { ...prev };
-          for (const [k, cols] of Object.entries(prev)) {
-            const filtered = cols
-              .map((c) => {
-                if (!c.runIds.includes(compId)) return c;
-                changed = true;
-                const rem = c.runIds.filter((id) => id !== compId);
-                return rem.length > 0 ? { ...c, runIds: rem, activePane: 0 } : null;
-              })
-              .filter((c): c is StripColumn => c !== null);
-            if (changed) next[k] = filtered;
-          }
-          return changed ? next : prev;
-        });
+        const pruneStrip = () => {
+          setColumnsByWs((prev) => removeRunFromAllWorkspaceColumns(prev, compId));
+        };
+        if (isHomeBoardActive()) {
+          requestAnimationFrame(pruneStrip);
+        } else {
+          pruneStrip();
+        }
       } else if (kind === "diff") {
         setDiffPanesMap((prev) => {
+          if (!(compId in prev)) return prev;
           const next = { ...prev };
           delete next[compId];
           return next;
         });
       } else if (kind === "files") {
         setFilesPanesMap((prev) => {
+          if (!(compId in prev)) return prev;
           const next = { ...prev };
           delete next[compId];
           return next;
         });
       } else if (kind === "pr") {
         setPrPanesMap((prev) => {
+          if (!(compId in prev)) return prev;
           const next = { ...prev };
           delete next[compId];
           return next;
@@ -8788,6 +8843,7 @@ function AppMain() {
       const d = drafts()[comp.id];
       if (d && !d.prompt.trim() && d.tags.length === 0) {
         setDrafts((prev) => {
+          if (!(comp.id in prev)) return prev;
           const next = { ...prev };
           delete next[comp.id];
           return next;
@@ -8796,7 +8852,7 @@ function AppMain() {
     }
     releaseBoardPeekFocus("companion");
     setBoardPeekCompanion(null);
-    focusBoardPeekSlot("parent");
+    setBoardPeekFocusSlot("parent");
   };
 
   const closeBoardPeek = (announceQueued = false) => {
@@ -9415,28 +9471,28 @@ function AppMain() {
       (rec?.title || "").trim() ||
       cleanPromptText(rec?.prompt || "", "Thread")
     ).slice(0, 36);
+    const wasPeeked = boardPeekTarget()?.id === runId;
     markRunRead(runId);
-    setRuns((prev) => prev.map((r) => (r.id === runId ? { ...r, archived: true } : r)));
-    setColumnsByWs((prev) => {
-      let changed = false;
-      const next: Record<string, StripColumn[]> = { ...prev };
-      for (const [k, cols] of Object.entries(prev)) {
-        const filtered = cols
-          .map((c) => {
-            if (!c.runIds.includes(runId)) return c;
-            changed = true;
-            const rem = c.runIds.filter((id) => id !== runId);
-            return rem.length > 0 ? { ...c, runIds: rem, activePane: 0 } : null;
-          })
-          .filter((c): c is StripColumn => c !== null);
-        if (changed) next[k] = filtered;
-      }
-      return changed ? next : prev;
-    });
     void api.archiveRun(runId).catch(() => {});
-    if (boardPeekTarget()?.id === runId) {
+
+    if (wasPeeked) {
+      // Close the peek drawer on frame 0 so its GPU slide-out starts immediately,
+      // then apply the board/strip list mutations on the next animation frame.
       releaseBoardPeekFocus("drawer", true);
+      setBoardPeekCompanion(null);
+      setBoardPeekFocusSlot("parent");
       setBoardPeekTarget(null);
+      const seq = ++nextArchiveSeq;
+      pendingArchiveSeqByRun.set(runId, seq);
+      requestAnimationFrame(() => {
+        if (pendingArchiveSeqByRun.get(runId) !== seq) return;
+        pendingArchiveSeqByRun.delete(runId);
+        applyOptimisticRunArchive(runId);
+        setColumnsByWs((prev) => removeRunFromAllWorkspaceColumns(prev, runId));
+      });
+    } else {
+      applyOptimisticRunArchive(runId);
+      setColumnsByWs((prev) => removeRunFromAllWorkspaceColumns(prev, runId));
     }
     showToast(`Moved "${label}" to Done`, {
       undoLabel: "Undo",
@@ -9445,9 +9501,14 @@ function AppMain() {
   };
 
   const restoreBoardRun = (runId: string) => {
-    setRuns((prev) =>
-      prev.map((r) => (r.id === runId ? { ...r, archived: false, settled_at: 0 } : r)),
-    );
+    cancelPendingArchive(runId);
+    setRuns((prev) => {
+      const idx = prev.findIndex((r) => r.id === runId);
+      if (idx < 0) return prev;
+      const copy = prev.slice();
+      copy[idx] = { ...copy[idx], archived: false, settled_at: 0 };
+      return copy;
+    });
     void api
       .unarchiveRun(runId)
       .then(() => refreshRunsAndUsage())
@@ -11841,6 +11902,17 @@ function AppMain() {
                               <span class="t3-term-tab-label" style="color:var(--text-muted);font-size:11px;">
                                 Starting shell…
                               </span>
+                            </div>
+                            <div class="t3-term-bar-right">
+                              <button
+                                type="button"
+                                class="t3-term-ico-btn"
+                                title="Close terminal"
+                                aria-label="Close terminal"
+                                onClick={() => closeBoardCompanion(true)}
+                              >
+                                <IconClose size={12} />
+                              </button>
                             </div>
                           </header>
                           <div class="term-host-wrap t3-term-body" />
