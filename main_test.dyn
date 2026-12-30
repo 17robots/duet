@@ -6,6 +6,27 @@ use "std/sync"
 use "std/testing"
 use "std/time"
 
+// Serialize tests that call save_app_settings() so concurrent test threads never race on the host secrets vault.
+g_test_settings_lock: sync.Mutex
+g_test_settings_cond: sync.Condition
+g_test_settings_busy: atomic.AtomicU32
+
+fn settings_gate_enter() {
+  sync.lock(&g_test_settings_lock)
+  for atomic.load_u32(&g_test_settings_busy, atomic.Acquire) != 0 {
+    _ = sync.condition_wait_timeout(&g_test_settings_cond, &g_test_settings_lock, 50 * time.Millisecond) catch .TimedOut
+  }
+  atomic.store_u32(&g_test_settings_busy, 1, atomic.Release)
+  sync.unlock(&g_test_settings_lock)
+}
+
+fn settings_gate_leave() {
+  sync.lock(&g_test_settings_lock)
+  atomic.store_u32(&g_test_settings_busy, 0, atomic.Release)
+  sync.condition_broadcast(&g_test_settings_cond)
+  sync.unlock(&g_test_settings_lock)
+}
+
 fn test_render_template() {
   region {
 
@@ -394,6 +415,8 @@ fn test_best_in_class_features() {
     rec2 := get_run(eng, rid) catch .{}
     testing.expect(rec2.verify_loop_max == 5 && rec2.verify_loop_cmd == "deck run test", "updated verify_loop should persist")
 
+    settings_gate_enter()
+    defer settings_gate_leave()
     s := load_app_settings(eng)
     s.post_edit_hook = "deck run check"
     s.auto_audit_conductor = true
@@ -459,6 +482,8 @@ fn test_race_webhooks_knowledge_analytics() {
     }
     defer close_engine(eng)
 
+    settings_gate_enter()
+    defer settings_gate_leave()
     s := load_app_settings(eng)
     s.discord_bot_token = "bot_tok_test"
     s.discord_channel_id = "123456789"
@@ -844,6 +869,8 @@ fn test_permissions_and_hook_guards() {
     }
     defer close_engine(eng)
 
+    settings_gate_enter()
+    defer settings_gate_leave()
     s := load_app_settings(eng)
     s.permission_policy = "ask"
     s.dangerous_cmd_guard = true
@@ -918,6 +945,8 @@ fn test_repo_config_and_budget_helpers() {
       return
     }
     defer close_engine(eng)
+    settings_gate_enter()
+    defer settings_gate_leave()
     s := load_app_settings(eng)
     s.daily_budget_usd = "10.00"
     s.thread_budget_usd = "2.50"
@@ -2424,6 +2453,7 @@ fn test_backend_group_b_audit_fixes() {
     testing.expect(!is_safe_project_root_dir(eng, "/var/log"), "/var/log rejected as project root")
 
     // 10. AppSettings in-memory cache + invalidation & FTS5 search_runs_db
+    settings_gate_enter()
     s_fast1 := load_app_settings_fast(eng)
     s_fast1.default_effort = "high"
     save_app_settings(eng, &s_fast1)
@@ -2431,6 +2461,7 @@ fn test_backend_group_b_audit_fixes() {
     testing.expect(s_fast2.default_effort == "high", "cached AppSettings must reflect saved update")
     set_setting_raw(eng, "default_effort", "medium")
     s_fast3 := load_app_settings_fast(eng)
+    settings_gate_leave()
     testing.expect(s_fast3.default_effort == "medium", "set_setting_raw must invalidate AppSettings cache")
 
     // FTS5 search_runs_db across title, prompt, and step output
