@@ -285,6 +285,11 @@ export function WorkspaceNavigator(props: WorkspaceNavigatorProps) {
   const [footerBucket, setFooterBucket] = createSignal<NavFooterBucket>("active");
   const [navScope, setNavScope] = createSignal<NavScopeFilter>(loadNavScope());
   const [toolsOpen, setToolsOpen] = createSignal(false);
+  const [portsOpen, setPortsOpen] = createSignal(false);
+  const [portsFade, setPortsFade] = createSignal<{ left: boolean; right: boolean }>({
+    left: false,
+    right: false,
+  });
   const [moreToolsOpen, setMoreToolsOpen] = createSignal(false);
   const [folderDropActive, setFolderDropActive] = createSignal(false);
   const interfaceMode = () => normalizeInterfaceMode(props.interfaceMode);
@@ -343,7 +348,17 @@ export function WorkspaceNavigator(props: WorkspaceNavigatorProps) {
   let ovKeyNavUntil = 0;
   let ovLastGPressAt = 0;
   let toolsAnchorRef: HTMLDivElement | undefined;
+  let portsAnchorRef: HTMLDivElement | undefined;
+  let portsListRef: HTMLDivElement | undefined;
   let sidebarScrollRef: HTMLDivElement | undefined;
+
+  const syncPortsFade = () => {
+    const el = portsListRef;
+    if (!el) return;
+    const left = el.scrollLeft > 2;
+    const right = el.scrollLeft + el.clientWidth < el.scrollWidth - 2;
+    setPortsFade((prev) => (prev.left === left && prev.right === right ? prev : { left, right }));
+  };
   const shiftGuard = createSidebarShiftGuard();
 
   // Floating Thread Hover Preview Card state (240ms intent delay, zero layout shift)
@@ -466,6 +481,49 @@ export function WorkspaceNavigator(props: WorkspaceNavigatorProps) {
       return () => {
         window.removeEventListener("pointerdown", onPtrDown, true);
         window.removeEventListener("keydown", onKey, true);
+      };
+    },
+  );
+
+  // Dismiss Live Ports popover on outside pointerdown, Escape, or when Navigator hides
+  createEffect(
+    () => [portsOpen(), isNavVisible(), props.livePorts?.length ?? 0] as const,
+    ([open, vis, count]) => {
+      if (open && (!vis || count === 0)) {
+        setPortsOpen(false);
+        return;
+      }
+      if (!open) return;
+      const onPtrDown = (e: PointerEvent) => {
+        if (e.target instanceof Node && portsAnchorRef?.contains(e.target)) return;
+        setPortsOpen(false);
+      };
+      const onKey = (e: KeyboardEvent) => {
+        if (e.key === "Escape") {
+          e.preventDefault();
+          e.stopPropagation();
+          setPortsOpen(false);
+        }
+      };
+      window.addEventListener("pointerdown", onPtrDown, true);
+      window.addEventListener("keydown", onKey, true);
+      return () => {
+        window.removeEventListener("pointerdown", onPtrDown, true);
+        window.removeEventListener("keydown", onKey, true);
+      };
+    },
+  );
+
+  // Keep Live Ports scroll-fade edges in sync with port list & viewport width
+  createEffect(
+    () => [props.livePorts?.length ?? 0, isNavVisible()] as const,
+    () => {
+      const raf = window.requestAnimationFrame(syncPortsFade);
+      const onResize = () => syncPortsFade();
+      window.addEventListener("resize", onResize, { passive: true });
+      return () => {
+        window.cancelAnimationFrame(raf);
+        window.removeEventListener("resize", onResize);
       };
     },
   );
@@ -1134,6 +1192,7 @@ export function WorkspaceNavigator(props: WorkspaceNavigatorProps) {
       if (isOv) {
         setFooterBucket("active");
         setToolsOpen(false);
+        setPortsOpen(false);
         setOvJumpRowWs(null);
         setOvCountStr("");
         setOvCmdOpen(false);
@@ -3197,6 +3256,92 @@ export function WorkspaceNavigator(props: WorkspaceNavigatorProps) {
             </div>
           </Show>
 
+          {/* === LIVE LOCALHOST PORTS STRIP === */}
+          <Show when={(props.livePorts?.length ?? 0) > 0 && props.onOpenPreviewUrl}>
+            <div
+              class="nav-ports-strip"
+              ref={(el) => (portsAnchorRef = el)}
+              title="Active localhost dev servers — click to open in Preview"
+            >
+              <button
+                type="button"
+                class={`nav-ports-label ${portsOpen() ? "active" : ""}`}
+                aria-expanded={portsOpen() ? "true" : "false"}
+                aria-haspopup="menu"
+                title="Show all active localhost dev servers"
+                onClick={() => setPortsOpen((v) => !v)}
+              >
+                <span class="nav-ports-dot" aria-hidden="true" />
+                <span>Live</span>
+              </button>
+              <div
+                class={`nav-ports-list ${portsFade().left ? "fade-left" : ""} ${portsFade().right ? "fade-right" : ""}`}
+                ref={(el) => {
+                  portsListRef = el;
+                  queueMicrotask(syncPortsFade);
+                }}
+                onScroll={syncPortsFade}
+              >
+                <For each={props.livePorts ?? []} keyed={(p) => p.port}>
+                  {(p) => (
+                    <button
+                      type="button"
+                      class="nav-port-pill"
+                      title={`Open ${p().label ? `${p().label} (` : ""}${p().url}${p().label ? ")" : ""} in Preview`}
+                      onClick={() => props.onOpenPreviewUrl?.(p().url)}
+                    >
+                      :{p().port}
+                    </button>
+                  )}
+                </For>
+              </div>
+              <Show when={(props.livePorts?.length ?? 0) > 2}>
+                <button
+                  type="button"
+                  class={`nav-ports-more ${portsOpen() ? "active" : ""}`}
+                  aria-expanded={portsOpen() ? "true" : "false"}
+                  aria-haspopup="menu"
+                  title={`View all ${props.livePorts?.length ?? 0} live servers`}
+                  onClick={() => setPortsOpen((v) => !v)}
+                >
+                  <span>{props.livePorts?.length ?? 0}</span>
+                  <IconChevronDown size={9} />
+                </button>
+              </Show>
+              <Show when={portsOpen()}>
+                <div class="glass-menu nav-ports-popover" role="menu">
+                  <div class="nav-ports-popover-hdr">
+                    <span class="nav-ports-dot" aria-hidden="true" />
+                    <span>Live Dev Servers</span>
+                    <span class="spacer" />
+                    <span class="nav-ports-popover-cnt">{props.livePorts?.length ?? 0}</span>
+                  </div>
+                  <div class="nav-ports-popover-list">
+                    <For each={props.livePorts ?? []} keyed={(p) => p.port}>
+                      {(p) => (
+                        <button
+                          type="button"
+                          class="menu-row nav-ports-popover-row"
+                          role="menuitem"
+                          title={`Open ${p().url} in Preview`}
+                          onClick={() => {
+                            setPortsOpen(false);
+                            props.onOpenPreviewUrl?.(p().url);
+                          }}
+                        >
+                          <span class="nav-ports-popover-port">:{p().port}</span>
+                          <span class="nav-ports-popover-label">
+                            {p().label || "localhost"}
+                          </span>
+                        </button>
+                      )}
+                    </For>
+                  </div>
+                </div>
+              </Show>
+            </div>
+          </Show>
+
           {/* === QUIET FOOTER (Sidebar Mode) === */}
           <div class="nav-foot">
             <div class="nav-foot-left">
@@ -3223,23 +3368,6 @@ export function WorkspaceNavigator(props: WorkspaceNavigatorProps) {
               </Show>
             </div>
 
-            <Show when={(props.livePorts?.length ?? 0) > 0 && props.onOpenPreviewUrl}>
-              <div class="nav-ports-strip" title="Active localhost dev servers — click to open in Preview">
-                <span class="nav-ports-label">Live</span>
-                <For each={(props.livePorts ?? []).slice(0, 4)} keyed={(p) => p.port}>
-                  {(p) => (
-                    <button
-                      type="button"
-                      class="nav-port-pill"
-                      title={`Open ${p().label ? `${p().label} (` : ""}${p().url}${p().label ? ")" : ""} in Preview`}
-                      onClick={() => props.onOpenPreviewUrl?.(p().url)}
-                    >
-                      :{p().port}
-                    </button>
-                  )}
-                </For>
-              </div>
-            </Show>
             <div class="nav-foot-right">
               <div class="nav-tools-anchor" ref={(el) => (toolsAnchorRef = el)}>
                 <button
