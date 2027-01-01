@@ -215,6 +215,9 @@ export function wmSafeKeybinds(): KeybindMap {
     const ch = def.defaultChord;
     if (def.id === "toggleLiveHome") {
       out[def.id] = "Ctrl+Alt+Shift+L";
+    } else if (def.id === "toggleThreadInfo") {
+      // Avoid Mod+Shift+I (Ctrl+Shift+I / Cmd+Shift+I), which browsers & WebViews reserve for DevTools
+      out[def.id] = "Ctrl+Alt+I";
     } else if (ch.startsWith("Ctrl+Alt+")) {
       out[def.id] = `Ctrl+Alt+Shift+${ch.slice("Ctrl+Alt+".length)}`;
     } else if (ch.startsWith("Alt+Shift+")) {
@@ -565,14 +568,33 @@ function normalizeKeyName(key: string, code?: string): string {
 
 const MODIFIER_KEYS = new Set(["Control", "Alt", "Shift", "Meta", "OS", "AltGraph"]);
 
-export function isAltGraphOrComposing(e: KeyboardEvent): boolean {
+function isAltDeadKeyChord(e: KeyboardEvent): boolean {
   return Boolean(
-    e.isComposing ||
-      e.keyCode === 229 ||
-      e.key === "Process" ||
-      e.key === "AltGraph" ||
-      e.getModifierState?.("AltGraph"),
+    e.key === "Dead" &&
+      e.altKey &&
+      !e.ctrlKey &&
+      !e.metaKey &&
+      !e.getModifierState?.("AltGraph") &&
+      Boolean(e.code) &&
+      (/^(?:Key[A-Z]|Digit[0-9])$/.test(e.code) ||
+        e.code === "Backquote" ||
+        e.code === "BracketLeft" ||
+        e.code === "BracketRight" ||
+        e.code === "Minus" ||
+        e.code === "Equal" ||
+        e.code === "Comma" ||
+        e.code === "Period" ||
+        e.code === "Slash"),
   );
+}
+
+export function isAltGraphOrComposing(e: KeyboardEvent): boolean {
+  if (e.key === "AltGraph" || e.getModifierState?.("AltGraph")) return true;
+  // macOS Option+I / Option+E / Option+U / Option+N / Option+` dead keys can fire with
+  // key="Dead" alongside keyCode=229 or isComposing=true in Chromium/WebKit. Allow them
+  // through so Alt+<letter> chords (e.g. Alt+I for Thread Info) still match via e.code.
+  if (isAltDeadKeyChord(e)) return false;
+  return Boolean(e.isComposing || e.keyCode === 229 || e.key === "Process");
 }
 
 /** Converts a KeyboardEvent into a canonical chord string like "Alt+Shift+J" or null for bare modifiers. */

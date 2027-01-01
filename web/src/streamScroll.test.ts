@@ -189,6 +189,27 @@ describe("evaluateStreamScroll", () => {
     expect(d.unstickForUser).toBe(false);
     expect(d.nextStickBottom).toBe(true);
   });
+
+  test("does not falsely unstick when top turn trims during programmatic send while new turn streams >160px", () => {
+    // Oldest turn (-1700px) trimmed from top (browser clamps scrollTop 9813 -> 8113),
+    // and new turn grows +300px before async scroll fires (scrollHeight 10404 -> 9004, dist = 300).
+    const d = evaluateStreamScroll({
+      now: 9000,
+      scrollTop: 8113,
+      scrollHeight: 9004,
+      clientHeight: 591,
+      prevScrollTop: 9813,
+      prevScrollHeight: 10404,
+      prevClientHeight: 591,
+      lastProgrammaticScrollTop: 9813,
+      programmaticScrollUntil: 9400,
+      userScrollIntentUntil: 0,
+      stickBottom: true,
+      autoLoadingHistory: false,
+    });
+    expect(d.unstickForUser).toBe(false);
+    expect(d.nextStickBottom).toBe(true);
+  });
 });
 
 describe("shouldPreventStripArrowScroll", () => {

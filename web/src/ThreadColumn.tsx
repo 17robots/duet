@@ -1994,10 +1994,6 @@ export function ThreadPane(props: ThreadPaneProps) {
     );
   });
 
-  const isNearBottom = (threshold = 80) =>
-    !streamRef ||
-    Math.max(0, streamRef.scrollHeight - streamRef.clientHeight - streamRef.scrollTop) <= threshold;
-
   const smoothScrollToBottom = () => {
     userScrollIntentUntil = 0;
     glideToBottom(20);
@@ -2042,13 +2038,19 @@ export function ThreadPane(props: ThreadPaneProps) {
           setHasUnreadBelow(false);
           requestAnimationFrame(() => {
             if (!streamRef) return;
-            const maxScroll = Math.max(0, streamRef.scrollHeight - streamRef.clientHeight);
+            const sh = streamRef.scrollHeight;
+            const ch = streamRef.clientHeight;
+            const maxScroll = Math.max(0, sh - ch);
             const targetTop = Math.min(savedScroll.scrollTop, maxScroll);
             programmaticScrollUntil = performance.now() + 260;
             streamRef.scrollTop = targetTop;
-            lastObservedScrollTop = streamRef.scrollTop;
-            lastObservedScrollHeight = streamRef.scrollHeight;
-            lastObservedClientHeight = streamRef.clientHeight;
+            const actualTop = streamRef.scrollTop;
+            const landedAtBottom = maxScroll - actualTop < STREAM_REATTACH_PX;
+            setStickBottom(landedAtBottom);
+            if (landedAtBottom) lastProgrammaticScrollTop = actualTop;
+            lastObservedScrollTop = actualTop;
+            lastObservedScrollHeight = sh;
+            lastObservedClientHeight = ch;
           });
           return;
         }
@@ -3134,7 +3136,6 @@ export function ThreadPane(props: ThreadPaneProps) {
       });
       return;
     }
-    const wasAtBottom = stickBottom() || isNearBottom(80);
     if (streamRef) {
       lastObservedScrollTop = streamRef.scrollTop;
       lastObservedScrollHeight = streamRef.scrollHeight;
@@ -3146,11 +3147,7 @@ export function ThreadPane(props: ThreadPaneProps) {
       attachments: tagsToParsedAttachments(params.tags),
       sentAt: lastOptimisticSentAt,
     });
-    if (wasAtBottom) {
-      smoothScrollToBottom();
-    } else {
-      setHasUnreadBelow(true);
-    }
+    smoothScrollToBottom();
     const handleFailure = (err: unknown) => {
       if (run().id !== targetRunId) return;
       setOptimisticMsg(null);
@@ -4161,11 +4158,12 @@ export function ThreadPane(props: ThreadPaneProps) {
               </svg>
             </button>
 
-            {/* Thread Info Badge — only appears in header when open, awaiting action, or live subagents are running (otherwise Alt+I / ⋯) */}
+            {/* Thread Info Badge — appears when open, linked PRs exist, awaiting action, or live subagents are running (otherwise Alt+I / ⋯) */}
             <Show
               when={
                 props.onToggleInfoDrawer &&
                 (props.infoDrawerOpen ||
+                  allInfoPrs().length > 0 ||
                   threadInfoPendingActions().length > 0 ||
                   subagents().some((s) => s.run.status === "running"))
               }
@@ -4180,6 +4178,13 @@ export function ThreadPane(props: ThreadPaneProps) {
                 }}
               >
                 <span>Info</span>
+                <Show when={allInfoPrs().length > 0}>
+                  <span class="tp-info-pr-count">
+                    {allInfoPrs().length === 1
+                      ? `#${allInfoPrs()[0].pr.number}`
+                      : `${allInfoPrs().length} PRs`}
+                  </span>
+                </Show>
                 <Show
                   when={threadInfoPendingActions().length > 0}
                   fallback={
@@ -6808,7 +6813,6 @@ export function ThreadPane(props: ThreadPaneProps) {
                         title="Interrupt current turn and send immediately"
                         onClick={() => {
                           const item = msg();
-                          const wasAtBottom = stickBottom() || isNearBottom(80);
                           if (streamRef) {
                             lastObservedScrollTop = streamRef.scrollTop;
                             lastObservedScrollHeight = streamRef.scrollHeight;
@@ -6820,11 +6824,7 @@ export function ThreadPane(props: ThreadPaneProps) {
                             attachments: tagsToParsedAttachments(item.tags ?? []),
                             sentAt: lastOptimisticSentAt,
                           });
-                          if (wasAtBottom) {
-                            smoothScrollToBottom();
-                          } else {
-                            setHasUnreadBelow(true);
-                          }
+                          smoothScrollToBottom();
                           props.onSendQueuedNow(idx());
                         }}
                       >

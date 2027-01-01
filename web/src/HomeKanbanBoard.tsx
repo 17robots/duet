@@ -861,7 +861,14 @@ export function HomeKanbanBoard(props: HomeKanbanBoardProps) {
         const prevDisplayed = displayedTarget();
         const phase = peekPhase();
 
-        setDisplayedTarget(next);
+        if (
+          !prevDisplayed ||
+          prevDisplayed.kind !== next.kind ||
+          prevDisplayed.id !== next.id ||
+          prevDisplayed.openedColumn !== next.openedColumn
+        ) {
+          setDisplayedTarget(next);
+        }
         setDisplayedCompanion(props.peekCompanion);
 
         if (reduced) {
@@ -2418,6 +2425,14 @@ export function HomeKanbanBoard(props: HomeKanbanBoardProps) {
           };
           const subItems = () => card()?.subItems ?? [];
           const hasSplit = () => Boolean(displayedCompanion());
+          const peekRunId = createMemo(() => {
+            const t = target();
+            return t.kind === "run" ? t.id : "";
+          });
+          const peekDraftId = createMemo(() => {
+            const t = target();
+            return t.kind === "draft" ? t.id : "";
+          });
           const drawerStyle = () => {
             const w = hasSplit() ? peekSplitWidthPx() : peekWidthPx();
             return w ? { width: `${w}px` } : undefined;
@@ -2704,10 +2719,15 @@ export function HomeKanbanBoard(props: HomeKanbanBoardProps) {
                   }}
                 >
                   <Show
-                    when={target().kind === "run"}
-                    fallback={props.renderDraftPeek(target().id)}
+                    when={peekRunId()}
+                    keyed
+                    fallback={
+                      <Show when={peekDraftId()} keyed>
+                        {(draftId) => props.renderDraftPeek(draftId)}
+                      </Show>
+                    }
                   >
-                    {props.renderRunPeek(target().id)}
+                    {(runId) => props.renderRunPeek(runId)}
                   </Show>
                 </div>
 

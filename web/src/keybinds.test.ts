@@ -119,6 +119,7 @@ describe("keybinds", () => {
     expect(wmSafe.wsUp).toBe("Mod+Shift+K");
     expect(wmSafe.moveColLeft).toBe("Ctrl+Alt+H");
     expect(wmSafe.moveColWsDown).toBe("Ctrl+Alt+Shift+J");
+    expect(wmSafe.toggleThreadInfo).toBe("Ctrl+Alt+I");
     expect(wmSafe.openPalette).toBe("Mod+K");
 
     expect(detectKeymapPreset(spatial)).toBe("spatial");
@@ -156,5 +157,40 @@ describe("keybinds", () => {
     const powers = KEYBIND_DEFS.filter((d) => d.tier === "power");
     expect(essentials.length).toBeGreaterThanOrEqual(12);
     expect(powers.length).toBeGreaterThanOrEqual(20);
+  });
+
+  test("macOS Option dead-key chords (Alt+I, Alt+E, Alt+U, Alt+N) match via e.code even when key='Dead' / keyCode=229 / isComposing=true", () => {
+    const map = defaultKeybinds();
+    const macDeadI = fakeKeyEvent({
+      key: "Dead",
+      code: "KeyI",
+      altKey: true,
+      keyCode: 229,
+      isComposing: true,
+    });
+    expect(matchesAction(macDeadI, "toggleThreadInfo", map)).toBe(true);
+    expect(eventToChord(macDeadI)).toBe("Alt+I");
+
+    const macDeadE = fakeKeyEvent({
+      key: "Dead",
+      code: "KeyE",
+      altKey: true,
+      keyCode: 229,
+      isComposing: true,
+    });
+    expect(matchesAction(macDeadE, "expelPane", map)).toBe(true);
+
+    // Real IME composition (no Alt) and AltGraph must still be ignored
+    const plainDead = fakeKeyEvent({ key: "Dead", code: "KeyI", altKey: false, isComposing: true });
+    expect(matchesAction(plainDead, "toggleThreadInfo", map)).toBe(false);
+    const imeProcess = fakeKeyEvent({ key: "Process", code: "KeyI", altKey: true, keyCode: 229, isComposing: true });
+    expect(matchesAction(imeProcess, "toggleThreadInfo", map)).toBe(false);
+    const altGrDead = fakeKeyEvent({
+      key: "Dead",
+      code: "KeyI",
+      altKey: true,
+      getModifierState: (m: string) => m === "AltGraph",
+    });
+    expect(matchesAction(altGrDead, "toggleThreadInfo", map)).toBe(false);
   });
 });

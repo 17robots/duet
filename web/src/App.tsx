@@ -357,10 +357,14 @@ export function App() {
               for (const rid of cols[c].runIds) openRunIds.add(rid);
             }
           }
-          // Also retain signals for Home live mirror columns so they never orphan on "Loading thread…"
+          // Also retain signals for Home live mirror columns & active board peek so they never orphan on "Loading thread…"
           for (const c of homeCombinedColumns()) {
             for (const rid of c.runIds) openRunIds.add(rid);
           }
+          const pt = boardPeekTarget();
+          if (pt && pt.kind === "run") openRunIds.add(pt.id);
+          const pc = boardPeekCompanion();
+          if (pc && (pc.kind === "side" || pc.kind === "subagent")) openRunIds.add(pc.id);
         }
         // BUG-5: keep signal subscribed while referenced by warm mounted columns
         if (!openRunIds.has(k)) {
@@ -2498,7 +2502,7 @@ export function App() {
   const hydratedRunIds = createMemo<Set<string>>(
     () => {
       const s = new Set<string>();
-      if (isHomeBoardActive()) {
+      if (activeWorkspace() === HOME_WS && homeViewMode() === "board") {
         const pt = boardPeekTarget();
         if (pt && pt.kind === "run") s.add(pt.id);
         const pc = boardPeekCompanion();
@@ -5150,46 +5154,86 @@ export function App() {
   };
 
   const toggleThreadInfoForRun = (targetRunId?: string) => {
-    const fCol = focusedCol();
-    const fPane = fCol ? fCol.runIds[fCol.activePane] ?? fCol.runIds[0] : "";
-    let rid = targetRunId || (fPane && !isVirtualPaneId(fPane) ? fPane : "");
-    // If focused on a PR window or other virtual window (e.g. Diff), resolve back to its source/nearest thread
-    if (!rid && fPane.startsWith("pr-")) {
-      const src = prPanesMap()[fPane]?.sourceRunId;
-      if (src) rid = src;
-    }
-    if (!rid) {
-      const cols = activeColumns();
-      const fIdx = fCol ? cols.findIndex((c) => c.id === fCol.id) : -1;
-      for (let i = fIdx >= 0 ? fIdx - 1 : cols.length - 1; i >= 0; i--) {
-        const candidate = cols[i].runIds.find((id) => !isVirtualPaneId(id));
-        if (candidate) {
-          rid = candidate;
-          break;
+    const onBoard = isHomeBoardActive();
+    let rid = targetRunId || "";
+    let openedFreshBoardPeek = false;
+
+    if (!rid && onBoard) {
+      const peek = boardPeekTarget();
+      const comp = boardPeekCompanion();
+      if (peek && comp && boardPeekFocusSlot() === "companion") {
+        if ((comp.kind === "side" || comp.kind === "subagent") && !isVirtualPaneId(comp.id)) {
+          rid = comp.id;
+        } else {
+          const parentCandidate = comp.parentId || (peek.kind === "run" ? peek.id : "");
+          if (parentCandidate && !isVirtualPaneId(parentCandidate)) {
+            rid = parentCandidate;
+          }
+        }
+      } else if (peek?.kind === "run" && !isVirtualPaneId(peek.id)) {
+        rid = peek.id;
+      } else if (!peek) {
+        const selId = boardSelectedCardId();
+        if (selId && !isVirtualPaneId(selId)) {
+          const rec = runsById().get(selId);
+          if (rec) {
+            openBoardPeek({ kind: "run", id: rec.id, openedColumn: "ready" });
+            rid = rec.id;
+            openedFreshBoardPeek = true;
+          }
         }
       }
+    }
+
+    if (!rid && !onBoard) {
+      const fCol = focusedCol();
+      const fPane = fCol ? fCol.runIds[fCol.activePane] ?? fCol.runIds[0] : "";
+      rid = fPane && !isVirtualPaneId(fPane) ? fPane : "";
+      // If focused on a PR window or other virtual window (e.g. Diff), resolve back to its source/nearest thread
+      if (!rid && fPane.startsWith("pr-")) {
+        const src = prPanesMap()[fPane]?.sourceRunId;
+        if (src) rid = src;
+      }
       if (!rid) {
-        for (const c of cols) {
-          const candidate = c.runIds.find((id) => !isVirtualPaneId(id));
+        const cols = activeColumns();
+        const fIdx = fCol ? cols.findIndex((c) => c.id === fCol.id) : -1;
+        for (let i = fIdx >= 0 ? fIdx - 1 : cols.length - 1; i >= 0; i--) {
+          const candidate = cols[i].runIds.find((id) => !isVirtualPaneId(id));
           if (candidate) {
             rid = candidate;
             break;
           }
         }
+        if (!rid) {
+          for (const c of cols) {
+            const candidate = c.runIds.find((id) => !isVirtualPaneId(id));
+            if (candidate) {
+              rid = candidate;
+              break;
+            }
+          }
+        }
       }
     }
+
     if (!rid) return;
     let opened = false;
     setThreadInfoOpenByRun((prev) => {
-      const next = !prev[rid];
+      const next = openedFreshBoardPeek ? true : !prev[rid];
       opened = next;
       return { ...prev, [rid]: next };
     });
     if (opened) {
-      // If we triggered Thread Info from a right-hand tool pane (like a PR window), ensure the owning thread is visible
-      const ownerCol = activeColumns().find((c) => c.runIds.includes(rid));
-      if (ownerCol && ownerCol.id !== focusedColId()) {
-        focusColumn(ownerCol.id, activeWorkspace());
+      if (onBoard) {
+        if (boardPeekTarget()?.id === rid && boardPeekFocusSlot() === "companion") {
+          setBoardPeekFocusSlot("parent");
+        }
+      } else {
+        // If we triggered Thread Info from a right-hand tool pane (like a PR window), ensure the owning thread is visible
+        const ownerCol = activeColumns().find((c) => c.runIds.includes(rid));
+        if (ownerCol && ownerCol.id !== focusedColId()) {
+          focusColumn(ownerCol.id, activeWorkspace());
+        }
       }
       // Quietly hydrate non-empty side chats so any PRs or subagents inside them appear in Thread Info
       for (const sc of sideChatsForParent(rid)) {
@@ -8767,6 +8811,7 @@ export function App() {
       const rootSel = slot === "companion" ? ".kb-peek-pane-companion" : ".kb-peek-pane-parent";
       const root = document.querySelector(rootSel) as HTMLElement | null;
       if (!root || !root.isConnected) return;
+      if (root.querySelector('[data-duet-drawer="true"], .thread-info-drawer')) return;
       const ta = root.querySelector("textarea.tp-input") as HTMLTextAreaElement | null;
       if (ta && !ta.disabled) {
         ta.focus({ preventScroll: true });
@@ -8780,13 +8825,14 @@ export function App() {
   };
 
   const openBoardPeek = (target: BoardPeekTarget) => {
-    const switchingCard = boardPeekTarget()?.id !== target.id;
+    const cur = boardPeekTarget();
+    const switchingCard = !cur || cur.id !== target.id || cur.kind !== target.kind;
     if (switchingCard && boardPeekCompanion()) {
       releaseBoardPeekFocus("companion");
     }
     setBoardSelectedCardId(target.id);
-    setBoardPeekTarget(target);
     if (switchingCard) {
+      setBoardPeekTarget(target);
       setBoardPeekCompanion(null);
     }
     setBoardPeekFocusSlot("parent");

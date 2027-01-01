@@ -56,7 +56,10 @@ export function evaluateStreamScroll(s: StreamScrollSample): StreamScrollDecisio
   // and a new turn grows slightly before the async scroll event fires, the browser's clamp
   // reduces scrollTop by ~clampDelta + growth without any user upward scroll.
   const shrinkClampGrace =
-    s.stickBottom && (heightShrank || maxScrollShrank) && !userScrollingUpIntent && dist <= 160;
+    s.stickBottom &&
+    (heightShrank || maxScrollShrank) &&
+    !userScrollingUpIntent &&
+    (dist <= 160 || s.now < s.programmaticScrollUntil);
   const movedUpThreshold = clampDelta > 0 ? clampDelta + 2 : 1;
   const movedUp =
     !s.autoLoadingHistory &&
