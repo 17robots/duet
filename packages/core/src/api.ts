@@ -3,6 +3,8 @@ import type {
   AnalyticsResponse,
   AppSettings,
   BoardNoteRecord,
+  ConductorRuleRecord,
+  CrewStatusResponse,
   BootstrapResponse,
   BridgeTestResponse,
   BrowserCommandResponse,
@@ -311,6 +313,9 @@ export function createCoreApi(request: CoreTransport, opts?: CoreApiOptions) {
     exportRun: (id: string) => get<RunExportResponse>(`/api/runs/${enc(id)}/export`),
     promoteRun: (id: string, workspace = "", cwd = "") =>
       post<RunDetailResponse>(`/api/runs/${enc(id)}/promote`, { workspace, cwd }),
+    promoteToConductor: (id: string) =>
+      post<RunDetailResponse>(`/api/runs/${enc(id)}/promote-conductor`),
+    runCrewStatus: (id: string) => get<CrewStatusResponse>(`/api/runs/${enc(id)}/crew`),
     handoffRun: (id: string, connectionId: string) =>
       post<HandoffRunResponse>(`/api/runs/${enc(id)}/handoff`, { connection_id: connectionId }),
     moveWorkspace: (id: string, workspace: string, cwd = "") =>
@@ -378,6 +383,26 @@ export function createCoreApi(request: CoreTransport, opts?: CoreApiOptions) {
         content: payload.content,
         files: payload.files ?? "",
       }),
+    conductorRulesList: (runId = "", workspace = "") =>
+      get<ConductorRuleRecord[]>(
+        `/api/conductor/rules?run_id=${enc(runId)}&workspace=${enc(workspace)}`,
+      ),
+    conductorRulesAdd: (payload: {
+      scope?: "captain" | "workspace" | "global";
+      run_id?: string;
+      workspace?: string;
+      content: string;
+    }) =>
+      post<ConductorRuleRecord>("/api/conductor/rules", {
+        scope: payload.scope ?? "captain",
+        run_id: payload.run_id ?? "",
+        workspace: payload.workspace ?? "",
+        content: payload.content,
+      }),
+    conductorRulesToggle: (ruleId: number) =>
+      post<{ ok: boolean }>(`/api/conductor/rules/${enc(String(ruleId))}/toggle`),
+    conductorRulesDelete: (ruleId: number) =>
+      del<{ ok: boolean }>(`/api/conductor/rules/${enc(String(ruleId))}`),
 
     // Triage: Snooze, Wake, Vault, Bulk, Title Regen, Prompt Suggest, Plans, Groups, Views, Project Meta
     snoozeRun: (

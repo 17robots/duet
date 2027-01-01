@@ -632,7 +632,7 @@ export function DraftPane(props: DraftPaneProps) {
                           }
                         >
                           <strong>Conductor</strong>
-                          <span>Delegates parallel workers</span>
+                          <span>Plans, dispatches crew &amp; auto-wakes</span>
                         </button>
                         <Show when={showRaceControls()}>
                           <button

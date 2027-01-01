@@ -24,6 +24,7 @@ import {
   serializeThreadDraft,
 } from "./queuedMessages";
 import {
+  type ConductorDrawerTab,
   ThreadBoardDrawer,
   ThreadShipDrawer,
   clearThreadBoardCaches,
@@ -1887,31 +1888,67 @@ export function ThreadPane(props: ThreadPaneProps) {
     return list;
   });
 
-  // Conductor Mode: Mission Bar, Shared Blackboard, & Persistent Project Memory
+  // Conductor Mode: Mission Bar, Crew Roster, Standing Rules, Shared Blackboard & Project Memory
   const isConductorThread = createMemo(
     () => composerMode() === "conductor" || run().interaction_mode === "conductor",
   );
   const [boardOpen, setBoardOpen] = createSignal(false);
+  const [boardInitialTab, setBoardInitialTab] = createSignal<ConductorDrawerTab | undefined>(undefined);
   const [boardNotes, setBoardNotes] = createSignal<BoardNoteRecord[]>([]);
+  const [conductorRulesCount, setConductorRulesCount] = createSignal(0);
+  const [promotingConductor, setPromotingConductor] = createSignal(false);
 
-  // Fetch board count quietly when in Conductor mode or subagents exist (deduped & scalar-keyed)
+  const openConductorHub = (tab?: ConductorDrawerTab) => {
+    setBoardInitialTab(tab);
+    setBoardOpen(true);
+  };
+
+  const handlePromoteToConductor = async () => {
+    if (promotingConductor()) return;
+    setPromotingConductor(true);
+    try {
+      await api.promoteToConductor(run().id);
+      setComposerMode("conductor");
+      props.onRefreshDetail?.();
+      props.onNotify?.(
+        "Promoted to Conductor — plans specs, dispatches Build crew & auto-wakes on reports",
+      );
+    } catch (err) {
+      props.onNotify?.(
+        err instanceof Error ? err.message : "Failed to promote thread to Conductor",
+      );
+    } finally {
+      setPromotingConductor(false);
+    }
+  };
+
+  // Fetch board & rules counts quietly when in Conductor mode or subagents exist (deduped & scalar-keyed)
   createEffect(
     () => {
       if (isInactive()) return "";
       const active = isConductorThread() || subagents().length > 0;
       const rid = run().id;
+      const ws = run().workspace || "home";
       if (!active || !rid) return "";
-      return `${rid}:${subagents().length}`;
+      return `${rid}|${ws}|${subagents().length}|${isConductorThread() ? 1 : 0}`;
     },
     (key) => {
       if (!key) return;
-      const rid = key.slice(0, key.indexOf(":"));
+      const [rid, ws, , condFlag] = key.split("|");
       let cancelled = false;
       void fetchCachedBoardNotes(rid)
         .then((notes) => {
           if (!cancelled) setBoardNotes(notes);
         })
         .catch(() => {});
+      if (condFlag === "1") {
+        void api
+          .conductorRulesList(rid, ws)
+          .then((list) => {
+            if (!cancelled) setConductorRulesCount(list.filter((r) => r.enabled).length);
+          })
+          .catch(() => {});
+      }
       return () => {
         cancelled = true;
       };
@@ -4693,17 +4730,38 @@ export function ThreadPane(props: ThreadPaneProps) {
                           <span class="menu-row-label">Open in Editor</span>
                         </button>
                       </Show>
+                      <Show when={!isConductorThread() && run().thread_kind !== "subagent"}>
+                        <button
+                          type="button"
+                          class="menu-row"
+                          disabled={promotingConductor()}
+                          onClick={() => {
+                            setMoreMenuOpen(false);
+                            void handlePromoteToConductor();
+                          }}
+                        >
+                          <IconSparkles size={13} />
+                          <span class="menu-row-label">
+                            {promotingConductor() ? "Promoting…" : "Promote to Conductor"}
+                          </span>
+                        </button>
+                      </Show>
                       <button
                         type="button"
                         class="menu-row"
                         onClick={() => {
                           setMoreMenuOpen(false);
-                          setBoardOpen((v) => !v);
+                          if (boardOpen()) {
+                            setBoardOpen(false);
+                          } else {
+                            openConductorHub(isConductorThread() ? undefined : "board");
+                          }
                         }}
                       >
                         <IconSparkles size={13} />
                         <span class="menu-row-label">
-                          Blackboard &amp; Memory{boardNotes().length > 0 ? ` (${boardNotes().length})` : ""}
+                          {isConductorThread() ? "Conductor Hub" : "Blackboard & Memory"}
+                          {boardNotes().length > 0 ? ` (${boardNotes().length})` : ""}
                         </span>
                       </button>
                       <Show when={props.onCollapseColumn}>
@@ -4901,7 +4959,93 @@ export function ThreadPane(props: ThreadPaneProps) {
         </div>
       </Show>
 
-      {/* Compact Handoff Strip — only shown when this thread handed off to other project rows (inline subagents live directly in chat) */}
+      {/* Captain-grade Conductor Mission Control Bar */}
+      <Show when={isConductorThread() && !props.overviewMode}>
+        {(() => {
+          const activeCrew = () =>
+            subagents().filter(
+              (s) =>
+                s.run.status === "running" ||
+                s.run.status === "queued" ||
+                s.run.status === "waiting_approval" ||
+                s.run.status === "waiting_input",
+            );
+          const recentCrew = () => subagents().slice(0, 6);
+          return (
+            <div class="conductor-bar captain-mission-bar">
+              <button
+                type="button"
+                class="conductor-badge"
+                title="Conductor Captain mode — plans specs, dispatches Build crew & auto-wakes on Crew Reports"
+                onClick={() =>
+                  boardOpen()
+                    ? setBoardOpen(false)
+                    : openConductorHub(subagents().length > 0 ? "crew" : "rules")
+                }
+              >
+                <IconSparkles size={11} />
+                <span>Conductor</span>
+                <Show when={activeCrew().length > 0}>
+                  <span class="conductor-badge-sub">
+                    · {activeCrew().length}/{subagents().length} active
+                  </span>
+                </Show>
+                <Show when={activeCrew().length === 0 && subagents().length > 0}>
+                  <span class="conductor-badge-sub">· {subagents().length} crew</span>
+                </Show>
+              </button>
+              <Show when={recentCrew().length > 0}>
+                <div class="conductor-workers">
+                  <For each={recentCrew()} keyed={(c) => c.run.id}>
+                    {(worker) => {
+                      const st = () => worker().run.status;
+                      const role = () =>
+                        (worker().run.role || "").trim() ||
+                        cleanPromptText(worker().run.prompt || "", "Worker").slice(0, 24);
+                      return (
+                        <button
+                          type="button"
+                          class={`conductor-worker-pill st-${st()}`}
+                          title={`${role()} (${st()})${worker().run.worktree_branch ? ` · ${worker().run.worktree_branch}` : ""} — click to open`}
+                          onClick={() => props.onOpenSubagentColumn(worker().run.id)}
+                        >
+                          <span class={statusDotClass(st())} />
+                          <span class="cw-role">{role()}</span>
+                          <Show when={worker().run.worktree_branch}>
+                            <span class="cw-meta">wt</span>
+                          </Show>
+                        </button>
+                      );
+                    }}
+                  </For>
+                </div>
+              </Show>
+              <div class="conductor-bar-actions">
+                <button
+                  type="button"
+                  class="conductor-bar-btn"
+                  title="Standing Conductor Rules (inherited by every crew worker)"
+                  onClick={() => openConductorHub("rules")}
+                >
+                  Rules{conductorRulesCount() > 0 ? ` (${conductorRulesCount()})` : ""}
+                </button>
+                <button
+                  type="button"
+                  class="conductor-bar-btn"
+                  title="Open Conductor Hub (Crew, Rules, Blackboard, Memory)"
+                  onClick={() =>
+                    openConductorHub(subagents().length > 0 ? "crew" : "board")
+                  }
+                >
+                  Hub{boardNotes().length > 0 ? ` · ${boardNotes().length}` : ""}
+                </button>
+              </div>
+            </div>
+          );
+        })()}
+      </Show>
+
+      {/* Compact Handoff Strip — only shown when this thread handed off to other project rows */}
       <Show when={launchedChildren().length > 0 && !props.overviewMode}>
         <div class="conductor-bar compact-handoffs">
           <span class="conductor-badge">↗ Handed off</span>
@@ -4932,7 +5076,7 @@ export function ThreadPane(props: ThreadPaneProps) {
         </div>
       </Show>
 
-      {/* Collapsible Shared Blackboard & Persistent Project Memory Drawer */}
+      {/* Collapsible Conductor Hub Drawer (Crew, Standing Rules, Shared Blackboard & Project Memory) */}
       <Show when={boardOpen() && !props.overviewMode}>
         <ThreadBoardDrawer
           runId={run().id}
@@ -4943,6 +5087,13 @@ export function ThreadPane(props: ThreadPaneProps) {
           onNotesChange={(next) => setBoardNotes(next)}
           onClose={() => setBoardOpen(false)}
           onNotify={props.onNotify}
+          isConductor={isConductorThread()}
+          initialTab={boardInitialTab()}
+          subagents={subagents()}
+          onOpenSubagent={(id) => props.onOpenSubagentColumn(id)}
+          onCancelSubagent={(id) => props.onCancelSubagent(id)}
+          onPromoteSubagent={props.onPromoteWorker}
+          onRulesCountChange={(c) => setConductorRulesCount(c)}
         />
       </Show>
 
@@ -5328,33 +5479,61 @@ export function ThreadPane(props: ThreadPaneProps) {
                     }
                   >
                   <Show when={showTurnUserBubble()}>
-                    <UserMessageBubble
-                      raw={step().prompt}
-                      copyLink={buildTurnLink(run().id, step().step_id)}
-                      onOpenFile={(p, ln) => props.onOpenFileRef?.(p, ln || undefined)}
-                      onOpenThread={(refId) => props.onJumpToChildThread?.(refId)}
-                      onOpenImage={(src, alt) => props.onPreviewImage?.(src, alt || "image")}
-                      onSaveSnippet={handleSaveSnippet}
-                      hasCodeCheckpoint={Boolean(step().op_id)}
-                      onEditRewind={
-                        props.onEditRewind
-                          ? (nextPrompt, rewindCode) => {
-                              const list = steps();
-                              const curIdx = list.findIndex((s) => s.step_id === step().step_id);
-                              const prev = curIdx > 0 ? list[curIdx - 1] : null;
-                              props.onEditRewind?.({
-                                stepId: step().step_id,
-                                prevStepId: prev?.step_id || "",
-                                prompt: nextPrompt,
-                                rewindCode,
-                                opId: prev?.op_id || step().op_id || "",
-                                provider: step().provider || composerProvider(),
-                                model: step().model || composerModel(),
-                              });
-                            }
-                          : undefined
+                    <Show
+                      when={step().step_id.startsWith("crew_")}
+                      fallback={
+                        <UserMessageBubble
+                          raw={step().prompt}
+                          copyLink={buildTurnLink(run().id, step().step_id)}
+                          onOpenFile={(p, ln) => props.onOpenFileRef?.(p, ln || undefined)}
+                          onOpenThread={(refId) => props.onJumpToChildThread?.(refId)}
+                          onOpenImage={(src, alt) => props.onPreviewImage?.(src, alt || "image")}
+                          onSaveSnippet={handleSaveSnippet}
+                          hasCodeCheckpoint={Boolean(step().op_id)}
+                          onEditRewind={
+                            props.onEditRewind
+                              ? (nextPrompt, rewindCode) => {
+                                  const list = steps();
+                                  const curIdx = list.findIndex((s) => s.step_id === step().step_id);
+                                  const prev = curIdx > 0 ? list[curIdx - 1] : null;
+                                  props.onEditRewind?.({
+                                    stepId: step().step_id,
+                                    prevStepId: prev?.step_id || "",
+                                    prompt: nextPrompt,
+                                    rewindCode,
+                                    opId: prev?.op_id || step().op_id || "",
+                                    provider: step().provider || composerProvider(),
+                                    model: step().model || composerModel(),
+                                  });
+                                }
+                              : undefined
+                          }
+                        />
                       }
-                    />
+                    >
+                      <details class="compact-boundary-card crew-report-boundary">
+                        <summary class="compact-boundary-summary">
+                          <span class="compact-boundary-line" />
+                          <span class="compact-boundary-pill">
+                            <IconSparkles size={11} />
+                            <span>
+                              {(step().prompt.split("\n")[0] || "Crew Report")
+                                .replace(/^\[|\]$/g, "")
+                                .trim()}
+                            </span>
+                            <span class="compact-boundary-meta">auto-wake ▾</span>
+                          </span>
+                          <span class="compact-boundary-line" />
+                        </summary>
+                        <div class="compact-boundary-body">
+                          <RichText
+                            text={step().prompt}
+                            onOpenFile={(p, ln) => props.onOpenFileRef?.(p, ln)}
+                            onPreviewImage={(url, alt) => props.onPreviewImage?.(url, alt)}
+                          />
+                        </div>
+                      </details>
+                    </Show>
                   </Show>
 
                   <Show when={showStepHead()}>

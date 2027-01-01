@@ -333,10 +333,17 @@ fn test_conductor_prompt_and_mcp_tools() {
     testing.expect(strings.contains(cp, "Interaction Mode: Conductor"), "conductor prompt should activate conductor instructions")
     testing.expect(strings.contains(cp, "list_providers"), "conductor prompt should mention list_providers")
     testing.expect(strings.contains(cp, "open_pane"), "conductor prompt should mention open_pane")
+    testing.expect(strings.contains(cp, "crew_status"), "conductor prompt should mention crew_status")
+    testing.expect(strings.contains(cp, "merge_worker"), "conductor prompt should mention merge_worker")
+    testing.expect(strings.contains(cp, "rules_manage"), "conductor prompt should mention rules_manage")
+    testing.expect(strings.contains(cp, "Crew Report"), "conductor prompt should explain autonomous Crew Report wake-up")
 
     manifest := mcp_tools_manifest()
     testing.expect(strings.contains(manifest, `"list_providers"`), "manifest should expose list_providers")
     testing.expect(strings.contains(manifest, `"list_workspaces"`), "manifest should expose list_workspaces")
+    testing.expect(strings.contains(manifest, `"crew_status"`), "manifest should expose crew_status")
+    testing.expect(strings.contains(manifest, `"merge_worker"`), "manifest should expose merge_worker")
+    testing.expect(strings.contains(manifest, `"rules_manage"`), "manifest should expose rules_manage")
     testing.expect(strings.contains(manifest, `"steer_worker"`), "manifest should expose steer_worker")
     testing.expect(strings.contains(manifest, `"cancel_worker"`), "manifest should expose cancel_worker")
     testing.expect(strings.contains(manifest, `"launch_thread"`), "manifest should expose launch_thread")
@@ -347,6 +354,161 @@ fn test_conductor_prompt_and_mcp_tools() {
     testing.expect(strings.contains(manifest, `"open_pane"`), "manifest should expose open_pane")
     testing.expect(strings.contains(manifest, `"memory_read"`), "manifest should expose memory_read")
     testing.expect(strings.contains(manifest, `"memory_write"`), "manifest should expose memory_write")
+  }
+}
+
+fn test_captain_conductor_rules_crew_and_autowake() {
+  region {
+    eng := init_engine_with_db_path("duet.dcf", "schemas/providers.schema.dcf", "schemas/workflow.schema.dcf", "web/dist", ":memory:") catch {
+      testing.expect(false, "failed to initialize in-memory engine")
+      return
+    }
+    defer close_engine(eng)
+
+    // 1. Start a normal thread and promote it to Conductor mode
+    parent_id := start_run(eng, .{
+      workspace: "duet",
+      workflow: "quick",
+      prompt: "Build captain orchestration",
+      provider: "mock",
+      cwd: ".",
+      mode: "default",
+    }, false) catch {
+      testing.expect(false, "failed creating initial parent run")
+      return
+    }
+    before_promo := get_run(eng, parent_id) catch {
+      testing.expect(false, "parent run should exist")
+      return
+    }
+    testing.expect(before_promo.interaction_mode == "default", "initial mode should be default")
+    testing.expect(promote_run_to_conductor_db(eng, parent_id), "promote_run_to_conductor_db should succeed")
+    after_promo := get_run(eng, parent_id) catch {
+      testing.expect(false, "promoted parent run should exist")
+      return
+    }
+    testing.expect(after_promo.interaction_mode == "conductor", "promoted thread should be in conductor mode")
+
+    // 2. Standing Conductor rules CRUD, scoping, toggle, delete, & prompt inheritance
+    r_global := add_conductor_rule_db(eng, "global", "", "", "Never force push main")
+    r_ws := add_conductor_rule_db(eng, "workspace", "", "duet", "Always run deck run test before reporting done")
+    r_cap := add_conductor_rule_db(eng, "captain", parent_id, "duet", "Keep API changes backward compatible")
+    r_other := add_conductor_rule_db(eng, "workspace", "", "other_repo", "Unrelated repo rule")
+    testing.expect(r_global.id > 0 && r_ws.id > 0 && r_cap.id > 0 && r_other.id > 0, "rules should get positive IDs")
+
+    applicable := list_conductor_rules_db(eng, parent_id, "duet", true)
+    testing.expect(applicable.len == 3, "should inherit captain + workspace + global rules only")
+    testing.expect(toggle_conductor_rule_db(eng, r_global.id), "toggle should succeed")
+    applicable2 := list_conductor_rules_db(eng, parent_id, "duet", true)
+    testing.expect(applicable2.len == 2, "disabled rule should be excluded from enabled_only query")
+    testing.expect(delete_conductor_rule_db(eng, r_other.id), "delete should succeed")
+
+    // Verify Conductor system prompt includes <conductor_rules>
+    dummy_step := StepRecord{ step_id: "step_1", kind: "agent", provider: "mock" }
+    cap_sys := compose_duet_system_prompt(eng, parent_id, "claude-cli", "", "conductor", &dummy_step, ".")
+    testing.expect(strings.contains(cap_sys, "<conductor_rules>"), "conductor prompt should include standing rules")
+    testing.expect(strings.contains(cap_sys, "Always run deck run test"), "conductor prompt should include workspace rule")
+    testing.expect(strings.contains(cap_sys, "Keep API changes backward compatible"), "conductor prompt should include captain rule")
+    testing.expect(!strings.contains(cap_sys, "Never force push main"), "disabled rule should not be injected")
+
+    // 3. File-claim overlap detection across active workers
+    active_w := start_run(eng, .{
+      workspace: "duet",
+      workflow: "quick",
+      prompt: "Long work",
+      provider: "mock",
+      cwd: ".",
+      parent_run_id: parent_id,
+      thread_kind: "subagent",
+      role: "Backend Worker",
+      files_owned: "server.dyn,store.dyn",
+      reported_to_parent: true,
+    }, false) catch {
+      testing.expect(false, "failed creating helper worker")
+      return
+    }
+    // Temporarily mark active_w as running to exercise overlap detection
+    update_run_status(eng, active_w, "running", "", false)
+    conflicts := find_file_claim_conflicts_db(eng, parent_id, "store.dyn,mcp.dyn")
+    testing.expect(conflicts.len == 1, "should detect overlapping file claim on store.dyn")
+    testing.expect(strings.contains(conflicts[0], "Backend Worker"), "conflict should name owning worker")
+    update_run_status(eng, active_w, "completed", "", true)
+
+    // Verify crew worker prompt inherits <conductor_rules> AND <crew_report_contract>
+    crew_sys := compose_duet_system_prompt(eng, active_w, "claude-cli", "", "default", &dummy_step, ".")
+    testing.expect(strings.contains(crew_sys, "<conductor_rules>"), "crew worker should inherit parent conductor rules")
+    testing.expect(strings.contains(crew_sys, "Keep API changes backward compatible"), "crew worker should inherit parent captain rule")
+    testing.expect(strings.contains(crew_sys, "<crew_report_contract>"), "crew worker should get structured completion report contract")
+
+    // 4. Autonomous Crew Report wake-up when async worker finishes under idle Conductor
+    steps_before := get_run_steps(eng, parent_id)
+    w_async := spawn_subagent_run(eng, parent_id, .{
+      role: "UI Builder",
+      prompt: "Polish mission bar",
+      acceptance_criteria: "Tests pass and no CSS regressions",
+      provider: "mock",
+      workspace: "duet",
+      cwd: ".",
+      files_owned: "web/src/ThreadColumn.tsx",
+      sync_wait: false,
+    }) catch {
+      testing.expect(false, "spawn_subagent_run failed")
+      return
+    }
+
+    // Wait up to 3s for async mock worker + auto-woken Conductor Crew Report step to finish
+    woke_ok := false
+    for _ in 0..60 {
+      region scratch {
+        psteps := get_run_steps(eng, parent_id)
+        if psteps.len > steps_before.len {
+          last := psteps[psteps.len - 1]
+          if strings.starts_with(last.step_id, "crew_") && last.status == "completed" {
+            testing.expect(strings.contains(last.prompt, "UI Builder"), "crew report digest should include worker role")
+            testing.expect(strings.contains(last.prompt, w_async), "crew report digest should include worker run_id")
+            woke_ok = true
+          }
+        }
+      }
+      if woke_ok { break }
+      time.sleep(50 * time.Millisecond)
+    }
+    testing.expect(woke_ok, "Conductor should auto-wake with a completed Crew Report step after async worker finishes")
+
+    // Verify Blackboard received automatic worker_report entry & crew_status lists workers
+    notes := list_board_notes_db(eng, parent_id)
+    saw_report_note := false
+    for n in notes {
+      if n.topic == "worker_report" && n.author == "UI Builder" { saw_report_note = true }
+    }
+    testing.expect(saw_report_note, "Blackboard should automatically record worker_report note")
+
+    crew_st := list_crew_status_db(eng, parent_id)
+    testing.expect(crew_st.completed_count >= 2 && crew_st.rules_count == 2, "crew_status should aggregate crew and enabled rule counts")
+
+    // 5. Synchronous worker (sync_wait: true) must NOT trigger duplicate auto-wake
+    steps_after_wake := get_run_steps(eng, parent_id)
+    w_sync := spawn_subagent_run(eng, parent_id, .{
+      role: "Sync Checker",
+      prompt: "Quick check",
+      provider: "mock",
+      workspace: "duet",
+      cwd: ".",
+      sync_wait: true,
+    }) catch {
+      testing.expect(false, "sync spawn_subagent_run failed")
+      return
+    }
+    for _ in 0..40 {
+      region scratch {
+        sr := get_run(eng, w_sync) catch .{}
+        if sr.status == "completed" || sr.status == "failed" { break }
+      }
+      time.sleep(50 * time.Millisecond)
+    }
+    time.sleep(150 * time.Millisecond)
+    steps_after_sync := get_run_steps(eng, parent_id)
+    testing.expect(steps_after_sync.len == steps_after_wake.len, "sync_wait worker must not double-wake Conductor")
   }
 }
 

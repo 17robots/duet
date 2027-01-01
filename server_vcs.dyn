@@ -683,6 +683,21 @@ fn api_vcs_merge_worktree(response: *http.Response, request: *const http.Request
       return
     }
     base := strings.trim(req.base_dir)
+    if base.len == 0 && run.parent_run_id.len > 0 {
+      parent := get_run(app.eng, run.parent_run_id) catch .{}
+      if parent.cwd.len > 0 && parent.cwd != "." && parent.worktree_path.len == 0 {
+        base = parent.cwd
+      }
+    }
+    if base.len == 0 && run.workspace.len > 0 {
+      ws_list := list_workspace_summaries_db(app.eng)
+      for w in ws_list {
+        if w.workspace == run.workspace && w.cwd.len > 0 && w.cwd != "." {
+          base = w.cwd
+          break
+        }
+      }
+    }
     if base.len == 0 { base = "." }
     if !is_allowed_workspace_dir(app.eng, base) {
       try send_api_error(response, 403, "base_dir outside registered workspaces")

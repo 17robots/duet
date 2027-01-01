@@ -1288,6 +1288,23 @@ fn init_engine_with_fallback(
   sq_execute(db, `CREATE TABLE IF NOT EXISTS provider_instances (id TEXT PRIMARY KEY, driver TEXT NOT NULL, display_name TEXT NOT NULL, instance_label TEXT NOT NULL DEFAULT '', accent_color TEXT NOT NULL DEFAULT '', shadow_home TEXT NOT NULL DEFAULT '', cli_args TEXT NOT NULL DEFAULT '', env_json TEXT NOT NULL DEFAULT '{}', model TEXT NOT NULL DEFAULT '', created_at INTEGER NOT NULL);`, schema_buf[..]) catch {}
   sq_execute(db, `CREATE TABLE IF NOT EXISTS schedule_deliveries (id INTEGER PRIMARY KEY AUTOINCREMENT, schedule_id TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'ok', signature_ok INTEGER NOT NULL DEFAULT 1, payload_preview TEXT NOT NULL DEFAULT '', rendered_prompt TEXT NOT NULL DEFAULT '', run_id TEXT NOT NULL DEFAULT '', created_at INTEGER NOT NULL);`, schema_buf[..]) catch {}
   sq_execute(db, `CREATE TABLE IF NOT EXISTS workflow_questions (id TEXT PRIMARY KEY, run_id TEXT NOT NULL, workflow_name TEXT NOT NULL DEFAULT '', kind TEXT NOT NULL DEFAULT 'decision', title TEXT NOT NULL, body TEXT NOT NULL DEFAULT '', choices_json TEXT NOT NULL DEFAULT '[]', status TEXT NOT NULL DEFAULT 'pending', answer_choice TEXT NOT NULL DEFAULT '', answer_reason TEXT NOT NULL DEFAULT '', created_at INTEGER NOT NULL, answered_at INTEGER NOT NULL DEFAULT 0);`, schema_buf[..]) catch {}
+  // Captain-grade Conductor migrations: worker report tracking, file ownership, and standing rules
+  sq_execute(db, "ALTER TABLE runs ADD COLUMN reported_to_parent INTEGER NOT NULL DEFAULT 0;", schema_buf[..]) catch {}
+  sq_execute(db, "ALTER TABLE runs ADD COLUMN files_owned TEXT NOT NULL DEFAULT '';", schema_buf[..]) catch {}
+  sq_execute(
+    db,
+    `CREATE TABLE IF NOT EXISTS conductor_rules (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      scope TEXT NOT NULL DEFAULT 'workspace',
+      run_id TEXT NOT NULL DEFAULT '',
+      workspace TEXT NOT NULL DEFAULT '',
+      content TEXT NOT NULL,
+      enabled INTEGER NOT NULL DEFAULT 1,
+      created_at INTEGER NOT NULL,
+      updated_at INTEGER NOT NULL
+    );`,
+    schema_buf[..],
+  ) catch {}
   sq_execute(db, `CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts USING fts5(run_id UNINDEXED, title, content, tokenize='unicode61');`, schema_buf[..]) catch {}
   // External-content FTS5 for run_steps (content='run_steps', content_rowid='rowid'):
   // eliminates duplicate text storage in run_steps_fts_content (~40% DB size reduction + ~50% lower step write amp).
@@ -3170,6 +3187,65 @@ fn append_steer_step(eng: *Engine, run_id: str, note: str, provider: str, model:
   prep_upd := sq_prepare(
     eng.db,
     "UPDATE runs SET status = 'running', error = '', resume_at = 0, rate_limit_msg = '', finished_at = 0, archived = 0, snoozed_until = 0, snoozed_at = 0, woke_from_snooze = 0, updated_at = ?1 WHERE id = ?2",
+  ) catch .{}
+  if prep_upd.statement.handle != nil {
+    stmt_upd := prep_upd.statement
+    sqlite.run(&stmt_upd, now, run_id) catch {}
+    sqlite.finalize(&stmt_upd)
+  }
+
+  notify_events(eng)
+  return step_id
+}
+
+fn append_crew_report_step(
+  eng: *Engine,
+  run_id: str,
+  report_prompt: str,
+  provider: str,
+  model: str,
+) str in region {
+  prov := provider
+  if prov.len == 0 { prov = eng_default_provider(eng) }
+  sqlite.checkout(&eng.db_gate)
+  defer sqlite.checkin(&eng.db_gate)
+
+  prep_cnt := sq_prepare(eng.db, "SELECT COUNT(*), COALESCE(MAX(seq), 0) FROM run_steps WHERE run_id = ?1") catch {
+    return ""
+  }
+  stmt_cnt := prep_cnt.statement
+  cnt: i64 = 0
+  max_seq: i64 = 0
+  if sqlite.first(&stmt_cnt, run_id) catch false {
+    cnt = sqlite.integer(&stmt_cnt, 0)
+    max_seq = sqlite.integer(&stmt_cnt, 1)
+  }
+  sqlite.finalize(&stmt_cnt)
+
+  next_seq := max_seq + 1
+  if next_seq <= cnt { next_seq = cnt + 1 }
+  now := unix_ms()
+  step_id := strings.format("crew_{}", next_seq)
+
+  prep_ins := sq_prepare(
+    eng.db,
+    `INSERT INTO run_steps(
+      run_id, step_id, title, kind, provider, model, needs_json, prompt, system_prompt,
+      command, status, approval_required, approved, retry_max, attempt, output, error,
+      started_at, finished_at, seq
+    ) VALUES(?1, ?2, 'Crew Report', 'agent', ?3, ?4, '[]', ?5, '', '', 'pending', 0, 1, 0, 0, '', '', ?6, 0, ?7)`,
+  ) catch {
+    return ""
+  }
+  stmt_ins := prep_ins.statement
+  ins_ok := true
+  sqlite.run(&stmt_ins, run_id, step_id, prov, model, report_prompt, now, next_seq) catch { ins_ok = false }
+  sqlite.finalize(&stmt_ins)
+  if !ins_ok { return "" }
+
+  prep_upd := sq_prepare(
+    eng.db,
+    "UPDATE runs SET status = 'running', error = '', finished_at = 0, updated_at = ?1 WHERE id = ?2",
   ) catch .{}
   if prep_upd.statement.handle != nil {
     stmt_upd := prep_upd.statement
@@ -5564,6 +5640,392 @@ fn promote_run_to_project_db(
   }
   sqlite.checkin(&eng.db_gate)
   emit_event(eng, run_id, "", "run_promoted", ws)
+}
+
+fn promote_run_to_conductor_db(eng: *Engine, run_id: str) bool {
+  now := unix_ms()
+  sqlite.checkout(&eng.db_gate)
+  prep := sq_prepare(
+    eng.db,
+    "UPDATE runs SET interaction_mode = 'conductor', updated_at = ?1 WHERE id = ?2 AND thread_kind != 'subagent'",
+  ) catch {
+    sqlite.checkin(&eng.db_gate)
+    return false
+  }
+  stmt := prep.statement
+  ok := true
+  sqlite.run(&stmt, now, run_id) catch { ok = false }
+  sqlite.finalize(&stmt)
+  sqlite.checkin(&eng.db_gate)
+  if ok {
+    emit_event(eng, run_id, "", "info", "Promoted thread to Conductor mode")
+  }
+  return ok
+}
+
+fn set_run_files_owned_db(eng: *Engine, run_id: str, files_owned: str) {
+  trimmed := strings.trim(files_owned)
+  if trimmed.len == 0 { return }
+  sqlite.checkout(&eng.db_gate)
+  defer sqlite.checkin(&eng.db_gate)
+  prep := sq_prepare(eng.db, "UPDATE runs SET files_owned = ?1 WHERE id = ?2") catch { return }
+  stmt := prep.statement
+  defer sqlite.finalize(&stmt)
+  sqlite.run(&stmt, trimmed, run_id) catch {}
+}
+
+fn set_run_reported_to_parent_db(eng: *Engine, run_id: str, reported: bool) {
+  val: i64 = 0
+  if reported { val = 1 }
+  sqlite.checkout(&eng.db_gate)
+  defer sqlite.checkin(&eng.db_gate)
+  prep := sq_prepare(eng.db, "UPDATE runs SET reported_to_parent = ?1 WHERE id = ?2") catch { return }
+  stmt := prep.statement
+  defer sqlite.finalize(&stmt)
+  sqlite.run(&stmt, val, run_id) catch {}
+}
+
+fn claim_unreported_finished_subagents_db(eng: *Engine, parent_id: str) []str in region {
+  sqlite.checkout(&eng.db_gate)
+  defer sqlite.checkin(&eng.db_gate)
+  prep := sq_prepare(
+    eng.db,
+    `SELECT id FROM runs
+     WHERE parent_run_id = ?1
+       AND thread_kind = 'subagent'
+       AND status IN ('completed', 'failed')
+       AND COALESCE(reported_to_parent, 0) = 0
+     ORDER BY finished_at ASC, created_at ASC
+     LIMIT 16`,
+  ) catch {
+    empty: []str
+    return empty
+  }
+  stmt := prep.statement
+  sqlite.query(&stmt, parent_id) catch {
+    sqlite.finalize(&stmt)
+    empty: []str
+    return empty
+  }
+  ids: [..]str
+  for (sqlite.next(&stmt) catch false) && ids.len < 16 {
+    #push(&ids, sq_text(&stmt, 0))
+  }
+  sqlite.done(&stmt)
+  sqlite.finalize(&stmt)
+
+  if ids.len > 0 {
+    prep_upd := sq_prepare(eng.db, "UPDATE runs SET reported_to_parent = 1 WHERE id = ?1") catch .{}
+    if prep_upd.statement.handle != nil {
+      stmt_upd := prep_upd.statement
+      for cid in ids {
+        sqlite.run(&stmt_upd, cid) catch {}
+      }
+      sqlite.finalize(&stmt_upd)
+    }
+  }
+  return ids[..]
+}
+
+fn split_claimed_paths(raw: str) []str in region {
+  out: [..]str
+  start: usize = 0
+  for i in 0..raw.len {
+    c := raw[i]
+    if c == ',' || c == ';' || c == '\n' || c == '\r' || c == '\t' || c == ' ' {
+      if i > start {
+        tok := strings.trim(raw[start..i])
+        if tok.len > 0 { #push(&out, tok) }
+      }
+      start = i + 1
+    }
+  }
+  if start < raw.len {
+    tok := strings.trim(raw[start..])
+    if tok.len > 0 { #push(&out, tok) }
+  }
+  return out[..]
+}
+
+fn find_file_claim_conflicts_db(eng: *Engine, parent_id: str, files_owned: str) []str in region out {
+  empty: []str
+  req_files := split_claimed_paths(files_owned)
+  if req_files.len == 0 { return empty }
+  sqlite.checkout(&eng.db_gate)
+  defer sqlite.checkin(&eng.db_gate)
+  prep := sq_prepare(
+    eng.db,
+    `SELECT role, COALESCE(files_owned, '')
+     FROM runs
+     WHERE parent_run_id = ?1
+       AND thread_kind = 'subagent'
+       AND status IN ('queued', 'running', 'waiting_approval', 'waiting_input')
+       AND COALESCE(files_owned, '') != ''
+     LIMIT 32`,
+  ) catch { return empty }
+  stmt := prep.statement
+  defer sqlite.finalize(&stmt)
+  sqlite.query(&stmt, parent_id) catch { return empty }
+  defer sqlite.done(&stmt)
+  conflicts: [..]str
+  for sqlite.next(&stmt) catch false {
+    region scratch {
+      other_role := sq_text(&stmt, 0)
+      if other_role.len == 0 { other_role = "worker" }
+      other_raw := sq_text(&stmt, 1)
+      other_files := split_claimed_paths(other_raw)
+      for rf in req_files {
+        for of in other_files {
+          if rf == of || strings.starts_with(rf, strings.format("{}/", of)) || strings.starts_with(of, strings.format("{}/", rf)) {
+            msg := strings.format("{} (claimed by {})", rf, other_role)
+            in out { #push(&conflicts, mem.clone(msg)) }
+          }
+        }
+      }
+    }
+  }
+  return conflicts[..]
+}
+
+fn normalize_conductor_rule_scope(raw: str) str {
+  s := strings.trim(raw)
+  if s == "captain" || s == "run" || s == "thread" { return "captain" }
+  if s == "global" || s == "all" { return "global" }
+  return "workspace"
+}
+
+fn list_conductor_rules_db(
+  eng: *Engine,
+  run_id: str,
+  workspace: str,
+  enabled_only: bool,
+) []ConductorRuleRecord in region {
+  rid := strings.trim(run_id)
+  ws := strings.trim(workspace)
+  sqlite.checkout(&eng.db_gate)
+  defer sqlite.checkin(&eng.db_gate)
+  sql_str: str = `SELECT id, scope, run_id, workspace, content, enabled, created_at, updated_at
+     FROM conductor_rules
+     WHERE (
+       scope = 'global'
+       OR (scope = 'workspace' AND ?1 != '' AND workspace = ?1)
+       OR (scope = 'captain' AND ?2 != '' AND run_id = ?2)
+     )
+     ORDER BY CASE scope WHEN 'captain' THEN 0 WHEN 'workspace' THEN 1 ELSE 2 END, id ASC
+     LIMIT 64`
+  if enabled_only {
+    sql_str = `SELECT id, scope, run_id, workspace, content, enabled, created_at, updated_at
+       FROM conductor_rules
+       WHERE enabled != 0 AND (
+         scope = 'global'
+         OR (scope = 'workspace' AND ?1 != '' AND workspace = ?1)
+         OR (scope = 'captain' AND ?2 != '' AND run_id = ?2)
+       )
+       ORDER BY CASE scope WHEN 'captain' THEN 0 WHEN 'workspace' THEN 1 ELSE 2 END, id ASC
+       LIMIT 64`
+  }
+  prep := sq_prepare(eng.db, sql_str) catch {
+    empty: []ConductorRuleRecord
+    return empty
+  }
+  stmt := prep.statement
+  defer sqlite.finalize(&stmt)
+  sqlite.query(&stmt, ws, rid) catch {
+    empty: []ConductorRuleRecord
+    return empty
+  }
+  defer sqlite.done(&stmt)
+  rows: [..]ConductorRuleRecord
+  for (sqlite.next(&stmt) catch false) && rows.len < 64 {
+    #push(&rows, .{
+      id: sqlite.integer(&stmt, 0),
+      scope: sq_text(&stmt, 1),
+      run_id: sq_text(&stmt, 2),
+      workspace: sq_text(&stmt, 3),
+      content: sq_text(&stmt, 4),
+      enabled: sqlite.integer(&stmt, 5) != 0,
+      created_at: sqlite.integer(&stmt, 6),
+      updated_at: sqlite.integer(&stmt, 7),
+    })
+  }
+  return rows[..]
+}
+
+fn add_conductor_rule_db(
+  eng: *Engine,
+  raw_scope: str,
+  raw_run_id: str,
+  raw_workspace: str,
+  raw_content: str,
+) ConductorRuleRecord {
+  now := unix_ms()
+  scope := normalize_conductor_rule_scope(raw_scope)
+  rid := strings.trim(raw_run_id)
+  ws := strings.trim(raw_workspace)
+  content := strings.trim(raw_content)
+  if scope == "global" {
+    rid = ""
+    ws = ""
+  } else if scope == "workspace" {
+    rid = ""
+    if ws.len == 0 { ws = "home" }
+  } else {
+    if rid.len == 0 {
+      scope = "workspace"
+      if ws.len == 0 { ws = "home" }
+    }
+  }
+  new_id: i64 = 0
+  sqlite.checkout(&eng.db_gate)
+  prep := sq_prepare(
+    eng.db,
+    "INSERT INTO conductor_rules (scope, run_id, workspace, content, enabled, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, 1, ?5, ?6)",
+  ) catch .{}
+  if prep.statement.handle != nil {
+    stmt := prep.statement
+    sqlite.run(&stmt, scope, rid, ws, content, now, now) catch {}
+    sqlite.finalize(&stmt)
+    prep_id := sq_prepare(eng.db, "SELECT last_insert_rowid()") catch .{}
+    if prep_id.statement.handle != nil {
+      stmt_id := prep_id.statement
+      if sqlite.first(&stmt_id) catch false {
+        new_id = sqlite.integer(&stmt_id, 0)
+      }
+      sqlite.finalize(&stmt_id)
+    }
+  }
+  sqlite.checkin(&eng.db_gate)
+  if rid.len > 0 {
+    emit_event(eng, rid, "", "board_updated", "rule_added")
+  } else {
+    notify_events(eng)
+  }
+  return .{
+    id: new_id,
+    scope: scope,
+    run_id: rid,
+    workspace: ws,
+    content: content,
+    enabled: true,
+    created_at: now,
+    updated_at: now,
+  }
+}
+
+fn toggle_conductor_rule_db(eng: *Engine, rule_id: i64) bool {
+  now := unix_ms()
+  sqlite.checkout(&eng.db_gate)
+  defer sqlite.checkin(&eng.db_gate)
+  prep := sq_prepare(
+    eng.db,
+    "UPDATE conductor_rules SET enabled = CASE WHEN enabled != 0 THEN 0 ELSE 1 END, updated_at = ?1 WHERE id = ?2",
+  ) catch { return false }
+  stmt := prep.statement
+  defer sqlite.finalize(&stmt)
+  sqlite.run(&stmt, now, rule_id) catch { return false }
+  notify_events(eng)
+  return true
+}
+
+fn delete_conductor_rule_db(eng: *Engine, rule_id: i64) bool {
+  sqlite.checkout(&eng.db_gate)
+  defer sqlite.checkin(&eng.db_gate)
+  prep := sq_prepare(eng.db, "DELETE FROM conductor_rules WHERE id = ?1") catch { return false }
+  stmt := prep.statement
+  defer sqlite.finalize(&stmt)
+  sqlite.run(&stmt, rule_id) catch { return false }
+  notify_events(eng)
+  return true
+}
+
+fn latest_step_output_preview(steps: []StepRecord, max_bytes: usize) str {
+  for i in 0..steps.len {
+    idx := steps.len - 1 - i
+    trimmed := strings.trim(steps[idx].output)
+    if trimmed.len > 0 {
+      if trimmed.len > max_bytes { return trimmed[..max_bytes] }
+      return trimmed
+    }
+  }
+  return ""
+}
+
+fn list_crew_status_db(eng: *Engine, parent_id: str) CrewStatusResponse in region {
+  parent := get_run(eng, parent_id) catch .{}
+  rules := list_conductor_rules_db(eng, parent_id, parent.workspace, true)
+  empty_crew: []CrewMemberSummary
+  out := CrewStatusResponse{
+    parent_run_id: parent_id,
+    interaction_mode: parent.interaction_mode,
+    rules_count: rules.len,
+    crew: empty_crew,
+  }
+  sqlite.checkout(&eng.db_gate)
+  prep := sq_prepare(
+    eng.db,
+    `SELECT id, role, status, workspace, cwd, worktree_path, worktree_branch,
+            COALESCE(files_owned, ''), error, created_at, finished_at
+     FROM runs
+     WHERE parent_run_id = ?1 AND thread_kind = 'subagent'
+     ORDER BY created_at DESC
+     LIMIT 32`,
+  ) catch {
+    sqlite.checkin(&eng.db_gate)
+    return out
+  }
+  stmt := prep.statement
+  sqlite.query(&stmt, parent_id) catch {
+    sqlite.finalize(&stmt)
+    sqlite.checkin(&eng.db_gate)
+    return out
+  }
+  rows: [..]CrewMemberSummary
+  for (sqlite.next(&stmt) catch false) && rows.len < 32 {
+    st := sq_text(&stmt, 2)
+    created := sqlite.integer(&stmt, 9)
+    finished := sqlite.integer(&stmt, 10)
+    end_ms := finished
+    if end_ms == 0 { end_ms = unix_ms() }
+    dur: i64 = 0
+    if created > 0 && end_ms >= created { dur = end_ms - created }
+    if st == "running" || st == "queued" || st == "waiting_approval" || st == "waiting_input" {
+      out.active_count += 1
+    } else if st == "completed" {
+      out.completed_count += 1
+    } else if st == "failed" || st == "rejected" {
+      out.failed_count += 1
+    }
+    #push(&rows, .{
+      run_id: sq_text(&stmt, 0),
+      role: sq_text(&stmt, 1),
+      status: st,
+      workspace: sq_text(&stmt, 3),
+      cwd: sq_text(&stmt, 4),
+      worktree_path: sq_text(&stmt, 5),
+      worktree_branch: sq_text(&stmt, 6),
+      files_owned: sq_text(&stmt, 7),
+      error: sq_text(&stmt, 8),
+      created_at: created,
+      finished_at: finished,
+      duration_ms: dur,
+    })
+  }
+  sqlite.done(&stmt)
+  sqlite.finalize(&stmt)
+  sqlite.checkin(&eng.db_gate)
+
+  // Enrich each crew member with provider, model, and latest summary excerpt.
+  for i in 0..rows.len {
+    steps := get_run_steps(eng, rows[i].run_id)
+    if steps.len > 0 {
+      last := steps[steps.len - 1]
+      rows[i].provider = last.provider
+      rows[i].model = last.model
+      rows[i].summary = latest_step_output_preview(steps, 600)
+    }
+  }
+  out.crew = rows[..]
+  return out
 }
 
 fn list_active_worktree_runs_db(eng: *Engine, workspace: str) []RunRecord in region {

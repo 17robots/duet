@@ -806,7 +806,7 @@ export function ModePicker(props: ModePickerProps) {
 
 const INTERACTION_MODES = [
   { id: "default", label: "Quick", hint: "Single-agent direct coding", danger: false },
-  { id: "conductor", label: "Conductor", hint: "Delegates parallel workers", danger: false },
+  { id: "conductor", label: "Conductor", hint: "Architect & crew · auto-wakes on reports", danger: false },
   { id: "plan", label: "Plan", hint: "Read-only architecture & plan", danger: false },
   { id: "auto", label: "Full Auto", hint: "Unrestricted edits & commands", danger: true },
 ];

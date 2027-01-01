@@ -200,6 +200,8 @@ struct CreateRunRequest {
   cache_read_tokens: i64,
   cache_write_tokens: i64,
   reasoning_tokens: i64,
+  files_owned: str,
+  reported_to_parent: bool,
 }
 
 struct RunLoopRequest {
@@ -217,6 +219,54 @@ struct DelegateRequest {
   workspace: str,
   cwd: str,
   files_owned: str,
+  acceptance_criteria: str,
+  sync_wait: bool,
+}
+
+struct ConductorRuleRecord {
+  id: i64,
+  scope: str,
+  run_id: str,
+  workspace: str,
+  content: str,
+  enabled: bool,
+  created_at: i64,
+  updated_at: i64,
+}
+
+struct CreateConductorRuleRequest {
+  scope: str,
+  run_id: str,
+  workspace: str,
+  content: str,
+}
+
+struct CrewMemberSummary {
+  run_id: str,
+  role: str,
+  status: str,
+  provider: str,
+  model: str,
+  workspace: str,
+  cwd: str,
+  worktree_path: str,
+  worktree_branch: str,
+  files_owned: str,
+  summary: str,
+  error: str,
+  created_at: i64,
+  finished_at: i64,
+  duration_ms: i64,
+}
+
+struct CrewStatusResponse {
+  parent_run_id: str,
+  interaction_mode: str,
+  active_count: u64,
+  completed_count: u64,
+  failed_count: u64,
+  rules_count: u64,
+  crew: []CrewMemberSummary,
 }
 
 struct BoardNoteRecord {

@@ -1996,6 +1996,87 @@ fn api_run_board_post(response: *http.Response, request: *const http.Request, ap
   }
 }
 
+fn api_run_crew_status(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
+  region {
+    run_id := try http.param(request, "id")
+    _ = get_run(app.eng, run_id) catch {
+      try send_api_error(response, 404, "run not found")
+      return
+    }
+    crew := list_crew_status_db(app.eng, run_id)
+    try send_json_value<CrewStatusResponse>(response, 200, crew)
+  }
+}
+
+fn api_run_promote_conductor(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
+  region {
+    run_id := try http.param(request, "id")
+    existing := get_run(app.eng, run_id) catch {
+      try send_api_error(response, 404, "run not found")
+      return
+    }
+    if existing.thread_kind == "subagent" {
+      try send_api_error(response, 400, "promote worker to a project thread before promoting to Conductor")
+      return
+    }
+    _ = promote_run_to_conductor_db(app.eng, run_id)
+    updated := get_run(app.eng, run_id) catch existing
+    try send_json_value<RunDetailResponse>(response, 200, build_run_detail(app.eng, updated))
+  }
+}
+
+fn api_conductor_rules_list(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
+  region {
+    rid_buf: [128]u8
+    ws_buf: [128]u8
+    rid := http.query_or(request, "run_id", rid_buf[..], "") catch ""
+    ws := http.query_or(request, "workspace", ws_buf[..], "") catch ""
+    rules := list_conductor_rules_db(app.eng, rid, ws, false)
+    try send_json_value<[]ConductorRuleRecord>(response, 200, rules)
+  }
+}
+
+fn api_conductor_rules_create(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
+  region {
+    req := json.unmarshal_bytes<CreateConductorRuleRequest>(request.body) catch err {
+      try send_json_parse_error(response, err, "invalid conductor rule payload")
+      return
+    }
+    if strings.trim(req.content).len == 0 {
+      try send_api_error(response, 400, "rule content is required")
+      return
+    }
+    created := add_conductor_rule_db(app.eng, req.scope, req.run_id, req.workspace, req.content)
+    try send_json_value<ConductorRuleRecord>(response, 201, created)
+  }
+}
+
+fn api_conductor_rules_toggle(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
+  region {
+    id_str := try http.param(request, "id")
+    rule_id := parse.value<i64>(id_str) catch 0
+    if rule_id <= 0 {
+      try send_api_error(response, 400, "invalid rule id")
+      return
+    }
+    ok := toggle_conductor_rule_db(app.eng, rule_id)
+    try send_json_value<ApiOk>(response, 200, .{ ok: ok })
+  }
+}
+
+fn api_conductor_rules_delete(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
+  region {
+    id_str := try http.param(request, "id")
+    rule_id := parse.value<i64>(id_str) catch 0
+    if rule_id <= 0 {
+      try send_api_error(response, 400, "invalid rule id")
+      return
+    }
+    ok := delete_conductor_rule_db(app.eng, rule_id)
+    try send_json_value<ApiOk>(response, 200, .{ ok: ok })
+  }
+}
+
 fn api_memory_get(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
   region {
     ws_buf: [128]u8
@@ -3807,6 +3888,8 @@ fn api_run_steer(response: *http.Response, request: *const http.Request, app: *S
       return
     }
     update_run_options(app.eng, run_id, strings.trim(req.effort), strings.trim(req.mode))
+    // Allow re-reporting to parent Conductor when a steered worker finishes its new turn.
+    set_run_reported_to_parent_db(app.eng, run_id, false)
     step_id := append_steer_step(app.eng, run_id, note, req.provider, strings.trim(req.model))
     if step_id.len == 0 {
       _ = get_run(app.eng, run_id) catch {
@@ -4765,7 +4848,7 @@ fn run_http_server(eng: *Engine, port: u16) !io.IoErr {
     g_audit_lock = sync.mutex()
     g_audit_cond = sync.condition()
 
-    routes: [250]http.Route<ServerApp> = [
+    routes: [256]http.Route<ServerApp> = [
       http.get<ServerApp>("/api/health", api_health),
       http.get<ServerApp>("/api/bootstrap", api_bootstrap),
       http.get<ServerApp>("/api/usage", api_usage_summary),
@@ -4913,10 +4996,16 @@ fn run_http_server(eng: *Engine, port: u16) !io.IoErr {
       http.get<ServerApp>("/api/runs/:id/export", api_run_export),
       http.post<ServerApp>("/api/runs/:id/handoff", api_run_handoff),
       http.post<ServerApp>("/api/runs/:id/delegate", api_run_delegate),
+      http.get<ServerApp>("/api/runs/:id/crew", api_run_crew_status),
       http.post<ServerApp>("/api/runs/:id/promote", api_run_promote),
+      http.post<ServerApp>("/api/runs/:id/promote-conductor", api_run_promote_conductor),
       http.post<ServerApp>("/api/runs/:id/launch-thread", api_run_launch_thread),
       http.get<ServerApp>("/api/runs/:id/board", api_run_board_list),
       http.post<ServerApp>("/api/runs/:id/board", api_run_board_post),
+      http.get<ServerApp>("/api/conductor/rules", api_conductor_rules_list),
+      http.post<ServerApp>("/api/conductor/rules", api_conductor_rules_create),
+      http.post<ServerApp>("/api/conductor/rules/:id/toggle", api_conductor_rules_toggle),
+      http.delete<ServerApp>("/api/conductor/rules/:id", api_conductor_rules_delete),
       http.post<ServerApp>("/api/runs/:id/resume", api_run_resume),
       http.post<ServerApp>("/api/runs/:id/sync", api_run_sync),
       http.post<ServerApp>("/api/runs/:id/rewind", api_run_rewind),

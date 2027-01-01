@@ -670,6 +670,45 @@ export interface BoardNoteRecord {
   created_at: number;
 }
 
+export interface ConductorRuleRecord {
+  id: number;
+  scope: "captain" | "workspace" | "global" | string;
+  run_id: string;
+  workspace: string;
+  content: string;
+  enabled: boolean;
+  created_at: number;
+  updated_at: number;
+}
+
+export interface CrewMemberSummary {
+  run_id: string;
+  role: string;
+  status: string;
+  provider: string;
+  model: string;
+  workspace: string;
+  cwd: string;
+  worktree_path: string;
+  worktree_branch: string;
+  files_owned: string;
+  summary: string;
+  error: string;
+  created_at: number;
+  finished_at: number;
+  duration_ms: number;
+}
+
+export interface CrewStatusResponse {
+  parent_run_id: string;
+  interaction_mode: string;
+  active_count: number;
+  completed_count: number;
+  failed_count: number;
+  rules_count: number;
+  crew: CrewMemberSummary[];
+}
+
 export interface ProjectMemoryRecord {
   workspace: string;
   cwd: string;

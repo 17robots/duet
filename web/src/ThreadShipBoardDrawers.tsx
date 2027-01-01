@@ -3,7 +3,16 @@ import { api } from "./api";
 import { IconGitPr } from "./icons";
 import { attachDrawerFocusAndEscape } from "./modalFocus";
 import { InlinePrCard, openInExternalBrowser, parsePrUrl, prCacheKey, type PrReference } from "./PrCard";
-import type { BoardNoteRecord, VcsShipStatusResponse } from "./types";
+import type {
+  BoardNoteRecord,
+  ConductorRuleRecord,
+  CrewMemberSummary,
+  CrewStatusResponse,
+  SubagentSummary,
+  VcsShipStatusResponse,
+} from "./types";
+
+export type ConductorDrawerTab = "crew" | "rules" | "board" | "memory";
 
 const BOARD_TTL_MS = 10000;
 const boardListCache = new Map<string, { ts: number; notes: BoardNoteRecord[] }>();
@@ -44,6 +53,21 @@ export async function fetchCachedBoardNotes(rid: string, force = false): Promise
   return req;
 }
 
+function fmtCrewDur(ms: number): string {
+  if (!ms || ms < 0) return "";
+  const s = Math.floor(ms / 1000);
+  if (s < 60) return `${s}s`;
+  const m = Math.floor(s / 60);
+  return `${m}m ${s % 60}s`;
+}
+
+function crewStatusDot(status: string): string {
+  if (status === "running" || status === "queued") return "t-dot running";
+  if (status === "completed") return "t-dot ok";
+  if (status === "failed" || status === "rejected" || status === "cancelled") return "t-dot err";
+  return "t-dot warn";
+}
+
 export function ThreadBoardDrawer(props: {
   runId: string;
   workspace: string;
@@ -53,11 +77,36 @@ export function ThreadBoardDrawer(props: {
   onNotesChange: (notes: BoardNoteRecord[]) => void;
   onClose: () => void;
   onNotify?: (msg: string) => void;
+  isConductor?: boolean;
+  initialTab?: ConductorDrawerTab;
+  subagents?: SubagentSummary[];
+  onOpenSubagent?: (runId: string) => void;
+  onCancelSubagent?: (runId: string) => void;
+  onPromoteSubagent?: (runId: string, targetWorkspace?: string) => void;
+  onRulesCountChange?: (count: number) => void;
 }) {
+  const defaultTab = (): ConductorDrawerTab => {
+    if (props.initialTab) return props.initialTab;
+    if (props.isConductor) return (props.subagents?.length ?? 0) > 0 ? "crew" : "rules";
+    return "board";
+  };
+  const [tab, setTab] = createSignal<ConductorDrawerTab>(defaultTab());
   const [boardDraft, setBoardDraft] = createSignal("");
   const [boardFilesDraft, setBoardFilesDraft] = createSignal("");
   const [boardBusy, setBoardBusy] = createSignal(false);
   const [boardErr, setBoardErr] = createSignal("");
+
+  const [crewData, setCrewData] = createSignal<CrewStatusResponse | null>(null);
+  const [mergingId, setMergingId] = createSignal("");
+
+  const [rules, setRules] = createSignal<ConductorRuleRecord[]>([]);
+  const [ruleDraft, setRuleDraft] = createSignal("");
+  const [ruleScope, setRuleScope] = createSignal<"captain" | "workspace" | "global">("captain");
+  const [ruleBusy, setRuleBusy] = createSignal(false);
+
+  const [memoryDraft, setMemoryDraft] = createSignal("");
+  const [memoryLoadedWs, setMemoryLoadedWs] = createSignal("");
+  const [memoryBusy, setMemoryBusy] = createSignal(false);
   let drawerRef: HTMLDivElement | undefined;
 
   createEffect(
@@ -71,20 +120,55 @@ export function ThreadBoardDrawer(props: {
     props.onNotesChange(notes);
   };
 
+  const loadCrew = async (rid: string) => {
+    const res = await api.runCrewStatus(rid).catch(() => null);
+    if (props.runId !== rid) return;
+    setCrewData(res);
+  };
+
+  const loadRules = async (rid: string, ws: string) => {
+    const list = await api.conductorRulesList(rid, ws).catch(() => [] as ConductorRuleRecord[]);
+    if (props.runId !== rid) return;
+    setRules(list);
+    props.onRulesCountChange?.(list.filter((r) => r.enabled).length);
+  };
+
+  const loadMemory = async (ws: string) => {
+    const key = ws || "home";
+    if (memoryLoadedWs() === key) return;
+    const rec = await api.memoryGet(key).catch(() => null);
+    if ((props.workspace || "home") !== key) return;
+    setMemoryDraft(rec?.content || "");
+    setMemoryLoadedWs(key);
+  };
+
   createEffect(
-    () => props.runId,
-    (rid) => {
+    () => [props.runId, props.workspace] as const,
+    ([rid, ws]) => {
       void loadBoardOnly(rid);
+      void loadCrew(rid);
+      void loadRules(rid, ws);
     },
   );
 
-  // Debounced board refresh on new events while drawer is open
   createEffect(
-    () => `${props.runId}:${props.eventCount}`,
+    () => [tab(), props.workspace] as const,
+    ([t, ws]) => {
+      if (t === "memory") void loadMemory(ws);
+    },
+  );
+
+  // Debounced refresh on new events while drawer is open
+  createEffect(
+    () => `${props.runId}:${props.eventCount}:${props.subagents?.length ?? 0}`,
     (key) => {
       const rid = key.slice(0, key.indexOf(":"));
       const timer = window.setTimeout(() => {
-        if (props.runId === rid) void loadBoardOnly(rid);
+        if (props.runId === rid) {
+          void loadBoardOnly(rid);
+          void loadCrew(rid);
+          void loadRules(rid, props.workspace);
+        }
       }, 800);
       return () => window.clearTimeout(timer);
     },
@@ -117,23 +201,159 @@ export function ThreadBoardDrawer(props: {
     }
   };
 
+  const submitRule = async () => {
+    const content = ruleDraft().trim();
+    if (!content || ruleBusy()) return;
+    setRuleBusy(true);
+    setBoardErr("");
+    try {
+      const created = await api.conductorRulesAdd({
+        scope: ruleScope(),
+        run_id: props.runId,
+        workspace: props.workspace || "home",
+        content,
+      });
+      const next = [...rules(), created];
+      setRules(next);
+      props.onRulesCountChange?.(next.filter((r) => r.enabled).length);
+      setRuleDraft("");
+      props.onNotify?.("Standing rule saved — crew will inherit it automatically");
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : "Failed to save rule.";
+      setBoardErr(msg);
+      props.onNotify?.(msg);
+    } finally {
+      setRuleBusy(false);
+    }
+  };
+
+  const toggleRule = async (r: ConductorRuleRecord) => {
+    try {
+      await api.conductorRulesToggle(r.id);
+      const next = rules().map((x) => (x.id === r.id ? { ...x, enabled: !x.enabled } : x));
+      setRules(next);
+      props.onRulesCountChange?.(next.filter((x) => x.enabled).length);
+    } catch (err) {
+      props.onNotify?.(err instanceof Error ? err.message : "Failed to toggle rule.");
+    }
+  };
+
+  const deleteRule = async (id: number) => {
+    try {
+      await api.conductorRulesDelete(id);
+      const next = rules().filter((x) => x.id !== id);
+      setRules(next);
+      props.onRulesCountChange?.(next.filter((x) => x.enabled).length);
+    } catch (err) {
+      props.onNotify?.(err instanceof Error ? err.message : "Failed to delete rule.");
+    }
+  };
+
+  const saveMemory = async () => {
+    if (memoryBusy()) return;
+    setMemoryBusy(true);
+    setBoardErr("");
+    try {
+      await api.memorySave({
+        workspace: props.workspace || "home",
+        cwd: props.cwd,
+        content: memoryDraft(),
+      });
+      props.onNotify?.(`Saved project memory for /${props.workspace || "home"}`);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : "Failed saving memory.";
+      setBoardErr(msg);
+      props.onNotify?.(msg);
+    } finally {
+      setMemoryBusy(false);
+    }
+  };
+
+  const mergeWorker = async (w: CrewMemberSummary) => {
+    if (mergingId()) return;
+    setMergingId(w.run_id);
+    setBoardErr("");
+    try {
+      const res = await api.vcsMergeWorktree({
+        run_id: w.run_id,
+        base_dir: props.cwd || "",
+        run_verify: false,
+        cleanup: false,
+      });
+      if (res.ok) {
+        props.onNotify?.(res.detail || `Merged ${w.role || "worker"} into base branch`);
+        void loadCrew(props.runId);
+      } else {
+        const msg = res.error || "Merge failed (check conflicts)";
+        setBoardErr(msg);
+        props.onNotify?.(msg);
+      }
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : "Merge failed";
+      setBoardErr(msg);
+      props.onNotify?.(msg);
+    } finally {
+      setMergingId("");
+    }
+  };
+
+  const crewMembers = () => crewData()?.crew ?? [];
+  const enabledRulesCount = () => rules().filter((r) => r.enabled).length;
+
   return (
     <div
       ref={(el) => (drawerRef = el)}
       class="conductor-drawer board-drawer"
       role="dialog"
       aria-modal="true"
-      aria-label="Blackboard"
+      aria-label="Conductor Hub"
       data-duet-drawer="true"
       onMouseDown={(e) => e.stopPropagation()}
     >
       <div class="conductor-drawer-head">
-        <span class="tp-tag">Blackboard ({props.notes.length})</span>
+        <div class="conductor-tabs" role="tablist" aria-label="Conductor sections">
+          <button
+            type="button"
+            role="tab"
+            aria-selected={tab() === "crew" ? "true" : "false"}
+            class={`conductor-tab ${tab() === "crew" ? "active" : ""}`}
+            onClick={() => setTab("crew")}
+          >
+            Crew{crewMembers().length > 0 ? ` (${crewMembers().length})` : ""}
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={tab() === "rules" ? "true" : "false"}
+            class={`conductor-tab ${tab() === "rules" ? "active" : ""}`}
+            onClick={() => setTab("rules")}
+          >
+            Rules{enabledRulesCount() > 0 ? ` (${enabledRulesCount()})` : ""}
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={tab() === "board" ? "true" : "false"}
+            class={`conductor-tab ${tab() === "board" ? "active" : ""}`}
+            onClick={() => setTab("board")}
+          >
+            Blackboard{props.notes.length > 0 ? ` (${props.notes.length})` : ""}
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={tab() === "memory" ? "true" : "false"}
+            class={`conductor-tab ${tab() === "memory" ? "active" : ""}`}
+            onClick={() => setTab("memory")}
+          >
+            Memory
+          </button>
+        </div>
         <button
           type="button"
           class="icon-btn"
-          aria-label="Close blackboard drawer"
-          title="Close Blackboard (Esc)"
+          aria-label="Close conductor drawer"
+          title="Close (Esc)"
           onClick={() => props.onClose()}
         >
           ×
@@ -150,7 +370,7 @@ export function ThreadBoardDrawer(props: {
           <button
             type="button"
             class="mini-btn"
-            aria-label="Dismiss blackboard error"
+            aria-label="Dismiss error"
             onClick={() => setBoardErr("")}
           >
             ×
@@ -158,60 +378,265 @@ export function ThreadBoardDrawer(props: {
         </div>
       </Show>
 
-      <div class="conductor-board-list">
-        <Show
-          when={props.notes.length > 0}
-          fallback={
-            <div class="conductor-empty">
-              No shared notes or file-ownership claims yet. The Conductor and workers post contracts and claimed files here.
-            </div>
-          }
-        >
-          <For each={props.notes} keyed={(n) => n.id}>
-            {(note) => (
-              <div class="board-note-row">
-                <span class={`board-topic ${note().topic === "file_claim" ? "claim" : ""}`}>
-                  {note().topic}
-                </span>
-                <span class="board-author">{note().author}</span>
-                <Show when={note().files}>
-                  <span class="board-files">{note().files}</span>
-                </Show>
-                <span class="board-text">{note().content}</span>
+      <Show when={tab() === "crew"}>
+        <div class="conductor-board-list">
+          <Show
+            when={crewMembers().length > 0}
+            fallback={
+              <div class="conductor-empty">
+                No crew workers dispatched yet. Conductor plans specs, fans out isolated Build workers in parallel, and wakes automatically when reports land.
               </div>
-            )}
-          </For>
-        </Show>
-      </div>
-      <form
-        class="board-post-form"
-        onSubmit={(e) => {
-          e.preventDefault();
-          void submitBoardNote();
-        }}
-      >
-        <input
-          class="settings-path-input slim"
-          type="text"
-          placeholder="Post a shared note or contract for workers…"
-          value={boardDraft()}
-          onInput={(e) => setBoardDraft(e.currentTarget.value)}
-        />
-        <input
-          class="settings-path-input slim board-files-in"
-          type="text"
-          placeholder="Files (optional)"
-          value={boardFilesDraft()}
-          onInput={(e) => setBoardFilesDraft(e.currentTarget.value)}
-        />
-        <button
-          type="submit"
-          class="primary-btn"
-          disabled={boardBusy() || (!boardDraft().trim() && !boardFilesDraft().trim())}
+            }
+          >
+            <For each={crewMembers()} keyed={(w) => w.run_id}>
+              {(w) => {
+                const isRunning = () =>
+                  w().status === "running" ||
+                  w().status === "queued" ||
+                  w().status === "waiting_approval" ||
+                  w().status === "waiting_input";
+                return (
+                  <div class="conductor-crew-row">
+                    <div class="conductor-crew-top">
+                      <span class={crewStatusDot(w().status)} />
+                      <span class="conductor-crew-role">{w().role || "Worker"}</span>
+                      <Show when={w().provider}>
+                        <span class="conductor-crew-meta">
+                          {w().provider}
+                          {w().model ? ` · ${w().model}` : ""}
+                        </span>
+                      </Show>
+                      <Show when={w().worktree_branch}>
+                        <span class="conductor-crew-branch" title={w().worktree_path}>
+                          {w().worktree_branch}
+                        </span>
+                      </Show>
+                      <Show when={w().duration_ms > 0}>
+                        <span class="conductor-crew-meta">{fmtCrewDur(w().duration_ms)}</span>
+                      </Show>
+                      <div class="conductor-crew-actions">
+                        <Show when={props.onOpenSubagent}>
+                          <button
+                            type="button"
+                            class="mini-btn"
+                            onClick={() => props.onOpenSubagent?.(w().run_id)}
+                          >
+                            Open
+                          </button>
+                        </Show>
+                        <Show when={w().worktree_path && w().status === "completed"}>
+                          <button
+                            type="button"
+                            class="mini-btn"
+                            disabled={mergingId() === w().run_id}
+                            onClick={() => void mergeWorker(w())}
+                          >
+                            {mergingId() === w().run_id ? "Merging…" : "Merge"}
+                          </button>
+                        </Show>
+                        <Show when={isRunning() && props.onCancelSubagent}>
+                          <button
+                            type="button"
+                            class="mini-btn danger"
+                            onClick={() => props.onCancelSubagent?.(w().run_id)}
+                          >
+                            Stop
+                          </button>
+                        </Show>
+                        <Show when={!isRunning() && props.onPromoteSubagent}>
+                          <button
+                            type="button"
+                            class="mini-btn"
+                            title="Elevate to standalone project thread"
+                            onClick={() => props.onPromoteSubagent?.(w().run_id, w().workspace)}
+                          >
+                            Promote
+                          </button>
+                        </Show>
+                      </div>
+                    </div>
+                    <Show when={w().files_owned}>
+                      <div class="conductor-crew-files">Files: {w().files_owned}</div>
+                    </Show>
+                    <Show when={w().error || w().summary}>
+                      <div class={`conductor-crew-preview ${w().error ? "err" : ""}`}>
+                        {(w().error || w().summary).replace(/\s+/g, " ").trim().slice(0, 180)}
+                      </div>
+                    </Show>
+                  </div>
+                );
+              }}
+            </For>
+          </Show>
+        </div>
+      </Show>
+
+      <Show when={tab() === "rules"}>
+        <div class="conductor-empty" style="padding:0 2px 2px;">
+          Standing rules automatically cascade to this Conductor and every Build crew worker it spawns.
+        </div>
+        <div class="conductor-board-list">
+          <Show
+            when={rules().length > 0}
+            fallback={
+              <div class="conductor-empty">
+                No standing rules yet. Add one below or tell Conductor “from now on, always…” in chat.
+              </div>
+            }
+          >
+            <For each={rules()} keyed={(r) => r.id}>
+              {(r) => (
+                <div class={`conductor-rule-row ${r().enabled ? "" : "disabled"}`}>
+                  <button
+                    type="button"
+                    class={`mini-btn ${r().enabled ? "active" : ""}`}
+                    title={r().enabled ? "Disable rule" : "Enable rule"}
+                    onClick={() => void toggleRule(r())}
+                  >
+                    {r().enabled ? "On" : "Off"}
+                  </button>
+                  <span class={`board-topic ${r().scope === "global" ? "claim" : ""}`}>
+                    {r().scope}
+                  </span>
+                  <span class="board-text">{r().content}</span>
+                  <button
+                    type="button"
+                    class="icon-btn"
+                    aria-label="Delete rule"
+                    title="Delete rule"
+                    onClick={() => void deleteRule(r().id)}
+                  >
+                    ×
+                  </button>
+                </div>
+              )}
+            </For>
+          </Show>
+        </div>
+        <form
+          class="board-post-form"
+          onSubmit={(e) => {
+            e.preventDefault();
+            void submitRule();
+          }}
         >
-          {boardBusy() ? "Posting…" : "Post"}
-        </button>
-      </form>
+          <select
+            class="settings-path-input slim conductor-scope-sel"
+            aria-label="Rule scope"
+            value={ruleScope()}
+            onChange={(e) =>
+              setRuleScope(e.currentTarget.value as "captain" | "workspace" | "global")
+            }
+          >
+            <option value="captain">This Conductor</option>
+            <option value="workspace">/{props.workspace || "home"}</option>
+            <option value="global">Global</option>
+          </select>
+          <input
+            class="settings-path-input slim"
+            type="text"
+            placeholder="e.g. Always run tests before reporting done…"
+            value={ruleDraft()}
+            onInput={(e) => setRuleDraft(e.currentTarget.value)}
+          />
+          <button
+            type="submit"
+            class="primary-btn"
+            disabled={ruleBusy() || !ruleDraft().trim()}
+          >
+            {ruleBusy() ? "Saving…" : "Add Rule"}
+          </button>
+        </form>
+      </Show>
+
+      <Show when={tab() === "board"}>
+        <div class="conductor-board-list">
+          <Show
+            when={props.notes.length > 0}
+            fallback={
+              <div class="conductor-empty">
+                No shared notes, contracts, or worker reports yet. The Conductor and crew post claims and reports here.
+              </div>
+            }
+          >
+            <For each={props.notes} keyed={(n) => n.id}>
+              {(note) => (
+                <div class="board-note-row">
+                  <span
+                    class={`board-topic ${
+                      note().topic === "file_claim" || note().topic === "file_conflict"
+                        ? "claim"
+                        : note().topic === "worker_failed"
+                          ? "err"
+                          : note().topic === "worker_report"
+                            ? "ok"
+                            : ""
+                    }`}
+                  >
+                    {note().topic}
+                  </span>
+                  <span class="board-author">{note().author}</span>
+                  <Show when={note().files}>
+                    <span class="board-files">{note().files}</span>
+                  </Show>
+                  <span class="board-text">{note().content}</span>
+                </div>
+              )}
+            </For>
+          </Show>
+        </div>
+        <form
+          class="board-post-form"
+          onSubmit={(e) => {
+            e.preventDefault();
+            void submitBoardNote();
+          }}
+        >
+          <input
+            class="settings-path-input slim"
+            type="text"
+            placeholder="Post a shared note or contract for workers…"
+            value={boardDraft()}
+            onInput={(e) => setBoardDraft(e.currentTarget.value)}
+          />
+          <input
+            class="settings-path-input slim board-files-in"
+            type="text"
+            placeholder="Files (optional)"
+            value={boardFilesDraft()}
+            onInput={(e) => setBoardFilesDraft(e.currentTarget.value)}
+          />
+          <button
+            type="submit"
+            class="primary-btn"
+            disabled={boardBusy() || (!boardDraft().trim() && !boardFilesDraft().trim())}
+          >
+            {boardBusy() ? "Posting…" : "Post"}
+          </button>
+        </form>
+      </Show>
+
+      <Show when={tab() === "memory"}>
+        <div class="conductor-empty" style="padding:0 2px 2px;">
+          Persistent Project Memory for <strong>/{props.workspace || "home"}</strong> — injected into future threads &amp; crew.
+        </div>
+        <textarea
+          class="settings-path-input memory-ta"
+          placeholder="Repo conventions, architecture notes, verify commands, pitfalls…"
+          value={memoryDraft()}
+          onInput={(e) => setMemoryDraft(e.currentTarget.value)}
+        />
+        <div style="display:flex;justify-content:flex-end;">
+          <button
+            type="button"
+            class="primary-btn"
+            disabled={memoryBusy()}
+            onClick={() => void saveMemory()}
+          >
+            {memoryBusy() ? "Saving…" : "Save Memory"}
+          </button>
+        </div>
+      </Show>
     </div>
   );
 }
