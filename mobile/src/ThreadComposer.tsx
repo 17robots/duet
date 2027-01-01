@@ -361,7 +361,6 @@ export const ThreadComposer = memo(
     const handleToggleVoiceRef = useRef<() => Promise<void>>(async () => {});
     const queueDispatchInFlightRef = useRef(false);
     const queuePausedRunRef = useRef<string>("");
-    const prevRunningRef = useRef(false);
     const prevRunIdRef = useRef("");
     const sendingGuardRef = useRef(false);
 
@@ -812,19 +811,16 @@ export const ThreadComposer = memo(
     useEffect(() => {
       if (runId !== prevRunIdRef.current) {
         prevRunIdRef.current = runId;
-        prevRunningRef.current = isBusy;
         if (queuePausedRunRef.current && queuePausedRunRef.current !== runId) {
           queuePausedRunRef.current = "";
         }
       }
       if (isBusy) {
-        prevRunningRef.current = true;
         if (queuePausedRunRef.current === runId) {
           queuePausedRunRef.current = "";
         }
         return;
       }
-      prevRunningRef.current = false;
       if (
         runStatus === "cancelled" ||
         runStatus === "failed" ||

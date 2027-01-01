@@ -3,8 +3,7 @@ import { api } from "./api";
 import { IconChevronDown, ProviderIcon } from "./icons";
 import { formatTimePref } from "./i18n";
 import { SettingsSectionCard, SettingsSegmentedRow, SettingsToggleRow } from "./SettingsPrimitives";
-import { getProviderPermissionCapability, type ProviderPermCapability } from "./stallAndPermissions";
-export { getProviderPermissionCapability, type ProviderPermCapability };
+import { getProviderPermissionCapability } from "./stallAndPermissions";
 import type {
   AppSettings,
   BudgetStatusResponse,

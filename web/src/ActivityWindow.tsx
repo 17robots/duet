@@ -13,7 +13,7 @@ import {
   type ActivityCategoryFilter,
   type ActivityVisibilityMode,
   type TimelineEntry,
-} from "./activityNormalize";
+} from "@duet/core/activity";
 
 export type ToolVisibilityMode = ActivityVisibilityMode;
 

@@ -969,7 +969,7 @@ fn extract_mcp_servers_from_json_file(
   max_items: usize,
 ) in region {
   if !fs.exists(path) { return }
-  raw := read_text_capped(path, 2 * MiB) catch { return }
+  raw := fs.read_text_bounded(path, 2 * MiB) catch { return }
   root := json.parse_borrowed(raw) catch { return }
   if !json.is_object(root) { return }
   extract_mcp_servers_from_object(eng, json.object_get(root, "mcpServers"), source, "global", out, seen, max_items)
@@ -1806,7 +1806,7 @@ struct ClaudeSessionMeta {
 }
 
 fn inspect_claude_jsonl_meta(file_path: str) ClaudeSessionMeta in region out {
-  raw := read_text_capped(file_path, 2 * MiB) catch { return .{} }
+  raw := fs.read_text_bounded(file_path, 2 * MiB) catch { return .{} }
   if raw.len == 0 { return .{} }
 
   sid: str = ""
@@ -1891,7 +1891,7 @@ fn scan_claude_code(eng: *Engine, bag: *ScanBag) ImportSourceSummary in region o
 
   if fs.exists(claude_json) {
     extract_mcp_servers_from_json_file(eng, claude_json, "claude", &bag.mcps, &bag.mcp_seen, MaxScanMcps)
-    raw: str = read_text_capped(claude_json, 2 * MiB) catch ""
+    raw: str = fs.read_text_bounded(claude_json, 2 * MiB) catch ""
     if raw.len > 0 {
       root := json.parse_borrowed(raw) catch nil
       projs: *const json.Value = nil
@@ -2028,7 +2028,7 @@ fn load_claude_thread_turns(
 ) []ImportedTurn!io.IoErr in region out {
   fpath := find_claude_session_file(session_id, hint_path)
   if fpath.len == 0 { fail .NotFound }
-  raw := try read_text_capped(fpath, 8 * MiB)
+  raw := try fs.read_text_bounded(fpath, 8 * MiB)
 
   acc := turn_acc_new(200)
   cwd: str = "."
@@ -2139,7 +2139,7 @@ fn parse_toml_args_array(raw: str) str in region {
 
 fn parse_codex_config_toml(eng: *Engine, toml_path: str, bag: *ScanBag) in region {
   if !fs.exists(toml_path) { return }
-  raw := read_text_capped(toml_path, 512 * KiB) catch { return }
+  raw := fs.read_text_bounded(toml_path, 512 * KiB) catch { return }
 
   cur_name: str = ""
   cur_cmd: str = ""
@@ -2296,7 +2296,7 @@ fn load_codex_thread_turns(
   if rollout.len > 0 && is_path_within(codex_root, rollout) && fs.exists(rollout) {
     out_rollout.* = mem.clone(rollout)
     out_stat.* = stat_file(rollout)
-    raw: str = read_text_capped(rollout, 8 * MiB) catch ""
+    raw: str = fs.read_text_bounded(rollout, 8 * MiB) catch ""
     if raw.len > 0 {
       pos: usize = 0
       for {
@@ -2417,7 +2417,7 @@ fn scan_opencode(eng: *Engine, bag: *ScanBag) ImportSourceSummary in region out 
     cfg_path = cfg_json
   }
   if fs.exists(cfg_path) {
-    raw: str = read_text_capped(cfg_path, 512 * KiB) catch ""
+    raw: str = fs.read_text_bounded(cfg_path, 512 * KiB) catch ""
     if raw.len > 0 {
       clean_json := strip_jsonc_line_comments(raw)
       root := json.parse_borrowed(clean_json) catch nil
@@ -3086,9 +3086,6 @@ struct ImportStatCaches {
 }
 
 g_import_caches: sync.Locked<ImportStatCaches>
-
-fn init_import_globals() {
-}
 
 fn jsonl_stat_lookup(key: str, out_path: *str, out_stat: *FileStat) bool in region {
   out_path.* = ""
@@ -3779,7 +3776,7 @@ fn parse_antigravity_subagent_transcript(
   empty_evs: []EventRecord
   tpath := antigravity_transcript_path(conv_id)
   if tpath.len == 0 || !fs.exists(tpath) { return empty_evs }
-  raw := read_text_capped(tpath, 8 * MiB) catch { return empty_evs }
+  raw := fs.read_text_bounded(tpath, 8 * MiB) catch { return empty_evs }
   if raw.len == 0 { return empty_evs }
 
   evs := #alloc_many(EventRecord, 64)

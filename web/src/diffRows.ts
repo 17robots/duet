@@ -313,3 +313,112 @@ export function buildSplitRows(diff: string): SplitDiffRow[] {
   }
   return rows;
 }
+
+const HUNK_HEADER_RE = /^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@/;
+
+function parseHunkCounts(line: string): { oldCount: number; newCount: number } | null {
+  const m = HUNK_HEADER_RE.exec(line);
+  if (!m) return null;
+  const oldCount = m[2] !== undefined ? Number.parseInt(m[2], 10) : 1;
+  const newCount = m[4] !== undefined ? Number.parseInt(m[4], 10) : 1;
+  return { oldCount, newCount };
+}
+
+export function extractSingleHunkPatch(rawLines: string[], hunkIdx: number): string {
+  if (hunkIdx < 0 || hunkIdx >= rawLines.length) return "";
+  const targetHunkLine = rawLines[hunkIdx];
+  if (!targetHunkLine.startsWith("@@")) return "";
+
+  let scanStart = 0;
+  for (let i = hunkIdx - 1; i >= 0; i--) {
+    if (rawLines[i].startsWith("diff --git ")) {
+      scanStart = i;
+      break;
+    }
+  }
+
+  let minusLine = "";
+  let plusLine = "";
+  let inHunk = false;
+  let oldRem = 0;
+  let newRem = 0;
+
+  for (let i = scanStart; i < hunkIdx; i++) {
+    const l = rawLines[i];
+    if (inHunk) {
+      if (oldRem <= 0 && newRem <= 0) {
+        if (l.startsWith("\\")) continue;
+        inHunk = false;
+      } else {
+        if (l.startsWith("\\")) continue;
+        if (l.startsWith("-")) {
+          oldRem -= 1;
+        } else if (l.startsWith("+")) {
+          newRem -= 1;
+        } else {
+          oldRem -= 1;
+          newRem -= 1;
+        }
+        continue;
+      }
+    }
+
+    if (l.startsWith("diff --git ")) {
+      minusLine = "";
+      plusLine = "";
+    } else if (l.startsWith("--- ")) {
+      minusLine = l;
+    } else if (l.startsWith("+++ ")) {
+      plusLine = l;
+    } else if (l.startsWith("@@")) {
+      const counts = parseHunkCounts(l);
+      if (counts) {
+        oldRem = counts.oldCount;
+        newRem = counts.newCount;
+        inHunk = oldRem > 0 || newRem > 0;
+      }
+    }
+  }
+
+  if (!minusLine || !plusLine) return "";
+
+  const out: string[] = [minusLine, plusLine, targetHunkLine];
+  const targetCounts = parseHunkCounts(targetHunkLine);
+  if (targetCounts) {
+    let remOld = targetCounts.oldCount;
+    let remNew = targetCounts.newCount;
+    for (let i = hunkIdx + 1; i < rawLines.length; i++) {
+      const l = rawLines[i];
+      if (remOld <= 0 && remNew <= 0) {
+        if (l.startsWith("\\")) {
+          out.push(l);
+          continue;
+        }
+        break;
+      }
+      if (l.startsWith("\\")) {
+        out.push(l);
+        continue;
+      }
+      if (l.startsWith("-")) {
+        remOld -= 1;
+      } else if (l.startsWith("+")) {
+        remNew -= 1;
+      } else {
+        remOld -= 1;
+        remNew -= 1;
+      }
+      out.push(l);
+    }
+  } else {
+    for (let i = hunkIdx + 1; i < rawLines.length; i++) {
+      const l = rawLines[i];
+      if (l.startsWith("@@") || l.startsWith("diff --git ")) {
+        break;
+      }
+      out.push(l);
+    }
+  }
+
+  return `${out.join("\n")}\n`;
+}

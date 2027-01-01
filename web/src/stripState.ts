@@ -78,9 +78,6 @@ export interface DragPayload {
   fromWs: string;
 }
 
-export const OVERVIEW_SCALE = 0.56;
-export const OVERVIEW_BASE_HEIGHT = 620;
-
 export function draftsStorageKeyFor(machineId?: string | null): string {
   const id = (machineId || "").trim();
   if (!id || id === "local") return DRAFTS_STORAGE_KEY;
@@ -161,13 +158,6 @@ export function nextWidthFromPresets(
 
 export function makeColId(): string {
   return `col-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
-}
-
-export function overviewBaseWidth(w: ColumnWidthPreset): number {
-  if (w === "narrow") return 420;
-  if (w === "wide") return 760;
-  if (w === "full") return 1020;
-  return 580;
 }
 
 export interface GlobalDraftDefaults {

@@ -6,7 +6,6 @@ import {
   compactThreadTitle,
   computeActiveTabPosition,
   computeAdjacentTabLabels,
-  computeDockSlotModes,
   computeNextDockAutoHidden,
   formatSubBadgeLabel,
   isParentBarVisible,
@@ -250,39 +249,6 @@ describe("mobileNavHelpers", () => {
     // Tiny jitter is ignored
     expect(resolveDockGesture({ dx: 6, dy: -5, canGlide: true })).toEqual({
       action: "none",
-    });
-  });
-
-  test("computeDockSlotModes keeps Slot 2 permanently Home across every surface", () => {
-    expect(computeDockSlotModes({ surface: "thread", activeWorkspace: "duet" })).toEqual({
-      leftMidKind: "home",
-      centerKind: "new",
-      rightMidKind: "tools",
-    });
-    expect(computeDockSlotModes({ surface: "thread", activeWorkspace: "home" })).toEqual({
-      leftMidKind: "home",
-      centerKind: "new",
-      rightMidKind: "tools",
-    });
-    expect(computeDockSlotModes({ surface: "blank", activeWorkspace: "home" })).toEqual({
-      leftMidKind: "home",
-      centerKind: "new",
-      rightMidKind: "tools",
-    });
-    expect(computeDockSlotModes({ surface: "blank", activeWorkspace: "duet" })).toEqual({
-      leftMidKind: "home",
-      centerKind: "new",
-      rightMidKind: "tools",
-    });
-    expect(computeDockSlotModes({ surface: "tool", activeWorkspace: "duet" })).toEqual({
-      leftMidKind: "home",
-      centerKind: "new",
-      rightMidKind: "tools",
-    });
-    expect(computeDockSlotModes({ surface: "board", activeWorkspace: "home" })).toEqual({
-      leftMidKind: "home",
-      centerKind: "new",
-      rightMidKind: "tools",
     });
   });
 

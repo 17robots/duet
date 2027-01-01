@@ -1,5 +1,5 @@
 import { Show, createEffect, createMemo, createSignal, onCleanup } from "solid-js";
-import { WIDTH_LABELS } from "./paneWidths";
+import { PaneHeaderActions } from "./PaneHeaderActions";
 import {
   api,
   downloadAuthorizedAsset,
@@ -289,54 +289,23 @@ export function ImagePane(props: ImagePaneProps) {
           >
             Open ↗
           </button>
-          <Show when={!props.overviewMode}>
-            <button
-              type="button"
-              class="icon-btn"
-              title={props.zenFocused ? "Return to strip (Alt+F)" : "Focus pane (Alt+F)"}
-              onClick={() => props.onToggleZenFocus()}
-            >
-              {props.zenFocused ? "⤡" : "⤢"}
-            </button>
-          </Show>
-          <Show when={!props.zenFocused && !props.overviewMode}>
-            <button
-              type="button"
-              class="icon-btn width-btn"
-              title="Cycle column width (Alt+R)"
-              onClick={() => props.onCycleWidth()}
-            >
-              {WIDTH_LABELS[props.columnWidth]}
-            </button>
-            <Show when={props.isStacked}>
-              <button
-                type="button"
-                class="icon-btn"
-                title="Expel pane (Alt+E)"
-                onClick={() => props.onExpel()}
-              >
-                ↗
-              </button>
-            </Show>
-            <Show when={props.canConsumeRight}>
-              <button
-                type="button"
-                class="icon-btn"
-                title="Stack right column (Alt+C)"
-                onClick={() => props.onConsumeRight()}
-              >
-                ⊞
-              </button>
-            </Show>
-          </Show>
-          <button
-            type="button"
-            class="icon-btn"
-            title="Close image pane (Alt+W)"
-            onClick={() => props.onClosePane()}
-          >
-            ×
-          </button>
+          <PaneHeaderActions
+            zenFocused={props.zenFocused}
+            overviewMode={props.overviewMode}
+            columnWidth={props.columnWidth}
+            isStacked={props.isStacked}
+            canConsumeRight={props.canConsumeRight}
+            closeTitle="Close image pane (Alt+W)"
+            closeAlwaysVisible
+            widthBtnClass="icon-btn width-btn"
+            consumeIcon="⊞"
+            allowConsumeWhenStacked
+            onToggleZenFocus={props.onToggleZenFocus}
+            onCycleWidth={props.onCycleWidth}
+            onExpel={props.onExpel}
+            onConsumeRight={props.onConsumeRight}
+            onClose={props.onClosePane}
+          />
         </div>
       </header>
 

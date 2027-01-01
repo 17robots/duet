@@ -1553,18 +1553,6 @@
   background: var(--bg);
 }
 
-.pr-review-bar {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  flex-wrap: wrap;
-  padding: 8px 10px;
-  border-radius: 10px;
-  border: 1px solid var(--border);
-  background: var(--surface-2);
-  margin-bottom: 10px;
-}
-
 .pr-check-pill {
   display: inline-flex;
   align-items: center;
@@ -1614,30 +1602,6 @@
   overflow: auto;
   white-space: pre-wrap;
   word-break: break-word;
-}
-
-.pr-viewed-bar {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  margin-bottom: 8px;
-}
-
-.pr-viewed-track {
-  flex: 1;
-  height: 6px;
-  border-radius: 999px;
-  background: var(--surface-2);
-  overflow: hidden;
-}
-
-.pr-viewed-fill {
-  width: 100%;
-  height: 100%;
-  background: var(--green);
-  border-radius: 999px;
-  transform-origin: left center;
-  transition: transform 160ms var(--ease-out);
 }
 
 .pr-file-card {

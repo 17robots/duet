@@ -307,28 +307,6 @@ export function resolveDockGesture(opts: {
   return { action: "none" };
 }
 
-export type DockSurface = "thread" | "blank" | "tool" | "board";
-
-export interface DockSlotModes {
-  /**
-   * Slot 2 is permanently Home across every surface (with a waiting-count badge when waitingCount > 0).
-   */
-  leftMidKind: "home";
-  centerKind: "new";
-  rightMidKind: "tools";
-}
-
-/**
- * Consistent 5-slot thumb dock across every surface:
- * [ Tabs ] · [ Home (+ badge) ] · [ + New ] · [ Tools ] · [ ⌕ Jump ]
- */
-export function computeDockSlotModes(_opts: {
-  surface: DockSurface;
-  activeWorkspace?: string;
-}): DockSlotModes {
-  return { leftMidKind: "home", centerKind: "new", rightMidKind: "tools" };
-}
-
 export interface AdjacentTabLabels {
   prevLabel: string | null;
   nextLabel: string | null;

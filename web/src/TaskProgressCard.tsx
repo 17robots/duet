@@ -38,11 +38,11 @@ export function TaskProgressCard(props: { tasks: TaskStepItem[]; running?: boole
           class="tasks-card-head"
           onClick={() => setUserExpanded(!expanded())}
         >
-          <span class={`tasks-head-dot ${allDone() ? "ok" : activeTask() && props.running !== false ? "live" : ""}`} />
+          <span class={`tasks-head-dot ${activeTask() && props.running !== false ? "live" : ""}`} />
           <span class="tasks-head-title">
             <Show
               when={!expanded() && activeTask()}
-              fallback={allDone() ? "All tasks completed" : "Tasks"}
+              fallback="Tasks"
             >
               <span class={props.running !== false ? "shimmer-text" : ""}>
                 {activeTask()!.text}

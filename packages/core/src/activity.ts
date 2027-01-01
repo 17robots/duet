@@ -102,18 +102,13 @@ function lastNonWhitespaceChar(text: string): string {
 export function parseEntryMeta(
   category: TimelineEntry["category"],
   text: string,
-  computeSummary = true,
 ): {
   summary: string;
   failed: boolean;
   exitCode: number | null;
   mcpServer: string;
 } {
-  const summary = !computeSummary
-    ? ""
-    : category === "thought"
-      ? latestSummaryLine(text)
-      : firstSummaryLine(text);
+  const summary = category === "thought" ? latestSummaryLine(text) : firstSummaryLine(text);
 
   let exitCode: number | null = null;
   const exitMatch = text.match(/\bexit(?:ed)?(?:\s+(?:code|status|with))?\s*[:=]?\s*(-?\d+)\b/i);

@@ -37,7 +37,6 @@ export function maskSecretValue(raw: string): string {
 export function detectPastedSecrets(text: string): DetectedSecret[] {
   if (!text || text.length < 16) return [];
   const found: DetectedSecret[] = [];
-  const seenSpans = new Set<string>();
   for (const pat of SECRET_PATTERNS) {
     pat.re.lastIndex = 0;
     let m: RegExpExecArray | null;
@@ -53,9 +52,6 @@ export function detectPastedSecrets(text: string): DetectedSecret[] {
         }
       }
       if (overlaps) continue;
-      const key = `${start}:${end}`;
-      if (seenSpans.has(key)) continue;
-      seenSpans.add(key);
       found.push({
         kind: pat.kind,
         match: m[0],

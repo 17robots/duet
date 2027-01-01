@@ -1,5 +1,4 @@
 import { parsePromptSpec } from "@duet/core/prompts";
-import * as Clipboard from "expo-clipboard";
 import * as Haptics from "expo-haptics";
 import React, { memo, useEffect, useMemo, useRef, useState } from "react";
 import {
@@ -33,7 +32,7 @@ import {
 import { MONO_FONT, type ReadingScale, type ThemePalette, useTheme } from "./theme";
 import { formatInlinePillText, parseThreadRefHref, splitSearchHighlights } from "./threadUtils";
 import type { PairedHost } from "./types";
-import { animateLayoutEase, contrastOnFill, pressStyle } from "./ui";
+import { animateLayoutEase, contrastOnFill, pressStyle, useCopyFeedback } from "./ui";
 
 export type { MarkdownTableData, TableAlign };
 export { HORIZONTAL_SWIPE_LOCK_PROPS, isHorizontalSwipeLocked, lockHorizontalSwipe };
@@ -123,14 +122,9 @@ function parseDuetAskBlock(raw: string): { specJson: string; title: string; ques
   };
 }
 
-function parseBlocks(raw: string, alreadyCleaned = false): Block[] {
+function parseBlocks(raw: string): Block[] {
   const blocks: Block[] = [];
-  let cleaned = raw || "";
-  if (!alreadyCleaned) {
-    if (cleaned.includes("\r")) cleaned = cleaned.replace(/\r\n/g, "\n");
-    if (cleaned.includes("<!--")) cleaned = cleaned.replace(/<!--[\s\S]*?-->/g, "");
-  }
-  const lines = cleaned.split("\n");
+  const lines = (raw || "").split("\n");
   let i = 0;
 
   while (i < lines.length) {
@@ -494,7 +488,7 @@ const CodeBlock = memo(function CodeBlock({
   onOpenHtmlFullscreen?: (payload: MobileHtmlFullscreenPayload) => void;
 }) {
   const { theme, readingScale } = useTheme();
-  const [copied, setCopied] = useState(false);
+  const { copied, copy } = useCopyFeedback("light");
   const [wrapped, setWrapped] = useState(false);
   const [showLineNums, setShowLineNums] = useState(false);
   const [htmlPreviewOpen, setHtmlPreviewOpen] = useState(false);
@@ -505,7 +499,6 @@ const CodeBlock = memo(function CodeBlock({
   const [expanded, setExpanded] = useState(false);
   const scrollDimsRef = useRef({ viewport: 0, content: 0, x: 0 });
   const [scrollEdges, setScrollEdges] = useState({ left: false, right: false });
-  const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const shellRunnable = Boolean(onRunCommand && isShellLang(lang) && code.trim().length > 0);
   const canScrollLeft = !wrapped && scrollEdges.left;
   const canScrollRight = !wrapped && scrollEdges.right;
@@ -517,31 +510,13 @@ const CodeBlock = memo(function CodeBlock({
     setScrollEdges((cur) => (cur.left === left && cur.right === right ? cur : { left, right }));
   };
 
-  useEffect(() => {
-    return () => {
-      if (copyTimerRef.current) {
-        clearTimeout(copyTimerRef.current);
-        copyTimerRef.current = null;
-      }
-    };
-  }, []);
-
   // Auto-expand collapsed code blocks when active Find query matches inside them
   const queryMatchesCode = Boolean(
     highlightQuery && code.toLowerCase().includes(highlightQuery.toLowerCase()),
   );
   const isExpanded = !isCollapsible || expanded || queryMatchesCode;
 
-  const onCopy = async () => {
-    await Clipboard.setStringAsync(code);
-    void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
-    setCopied(true);
-    if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
-    copyTimerRef.current = setTimeout(() => {
-      copyTimerRef.current = null;
-      setCopied(false);
-    }, 1400);
-  };
+  const onCopy = () => copy(code);
 
   const contentNode = (
     <HighlightedCodeLines
@@ -792,7 +767,7 @@ function blockEqual(a: Block, b: Block): boolean {
     case "hr":
       return true;
     case "code":
-      return b.type === "code" && a.lang === b.lang && a.text === b.text;
+      return b.type === "code" && a.lang === b.lang && a.text === b.text && a.closed === b.closed;
     case "visual_card":
       return (
         b.type === "visual_card" &&
@@ -1107,17 +1082,7 @@ const MarkdownTable = memo(function MarkdownTable({
   const scrollXRef = useRef(0);
   const [scrollEdges, setScrollEdges] = useState({ left: false, right: false });
   const [expanded, setExpanded] = useState(false);
-  const [copied, setCopied] = useState(false);
-  const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-
-  useEffect(() => {
-    return () => {
-      if (copyTimerRef.current) {
-        clearTimeout(copyTimerRef.current);
-        copyTimerRef.current = null;
-      }
-    };
-  }, []);
+  const { copied, copy } = useCopyFeedback("light");
 
   const tableFontSize = Math.max(11.5, Math.round((readingScale.bodySize - 2) * 10) / 10);
   const tableLineHeight = Math.round(tableFontSize * 1.42);
@@ -1282,18 +1247,7 @@ const MarkdownTable = memo(function MarkdownTable({
     highlightQuery,
   ]);
 
-  const onCopyTable = async () => {
-    const md = formatTableAsMarkdown(headers, aligns, rows);
-    if (!md) return;
-    await Clipboard.setStringAsync(md);
-    void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
-    setCopied(true);
-    if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
-    copyTimerRef.current = setTimeout(() => {
-      copyTimerRef.current = null;
-      setCopied(false);
-    }, 1400);
-  };
+  const onCopyTable = () => copy(formatTableAsMarkdown(headers, aligns, rows));
 
   return (
     <View
@@ -1874,18 +1828,18 @@ export const MarkdownView = memo(function MarkdownView({
         prefixBlocks = cache.blocks;
       } else if (canResume && splitAt > cache.prefix.length) {
         const delta = cleaned.slice(cache.prefix.length, splitAt);
-        const deltaBlocks = parseBlocks(delta, true);
+        const deltaBlocks = parseBlocks(delta);
         prefixBlocks = deltaBlocks.length > 0 ? [...cache.blocks, ...deltaBlocks] : cache.blocks;
         prefixCacheRef.current = { prefix, blocks: prefixBlocks, isSplitPrefix: true };
       } else {
-        prefixBlocks = parseBlocks(prefix, true);
+        prefixBlocks = parseBlocks(prefix);
         prefixCacheRef.current = { prefix, blocks: prefixBlocks, isSplitPrefix: true };
       }
-      const tailBlocks = parseBlocks(tail, true);
+      const tailBlocks = parseBlocks(tail);
       return tailBlocks.length > 0 ? [...prefixBlocks, ...tailBlocks] : prefixBlocks;
     }
     const effective = streaming ? stabilizeStreamingTail(cleaned) : cleaned;
-    const all = parseBlocks(effective, true);
+    const all = parseBlocks(effective);
     prefixCacheRef.current = { prefix: cleaned, blocks: all, isSplitPrefix: false };
     return all;
   }, [text, streaming]);

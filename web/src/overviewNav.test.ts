@@ -10,12 +10,10 @@ import {
   jumpOverviewToVisualRow,
   parseOverviewCommand,
   parseOverviewSearchQuery,
-  removeOverviewSearchToken,
   resolveOverviewEscapeAction,
   shouldKeepEmptyOverviewRow,
   stepOverviewSelection,
   toggleOverviewActivePill,
-  toggleOverviewActiveToken,
 } from "./overviewNav";
 
 function box(key: string, ws: string, left: number, top: number, w = 220, h = 56): OverviewTileBox {
@@ -321,10 +319,7 @@ describe("overviewNav 2D spatial navigation", () => {
     expect(mixed.tokens.map((t) => t.raw)).toEqual(["is:active", "type:term"]);
     expect(mixed.remainingText).toBe("auth");
 
-    // Removing & toggling tokens/pills cleanly
-    expect(removeOverviewSearchToken("is:active type:term auth", "type:term")).toBe("is:active auth");
-    expect(toggleOverviewActiveToken("auth")).toEqual({ nextQuery: "is:active auth", isActive: true });
-    expect(toggleOverviewActiveToken("is:active auth")).toEqual({ nextQuery: "auth", isActive: false });
+    // Toggling pills cleanly
     const toggledOn = toggleOverviewActivePill([]);
     expect(toggledOn.isActive).toBe(true);
     expect(toggledOn.nextTokens.map((t) => t.raw)).toEqual(["is:active"]);

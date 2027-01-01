@@ -327,7 +327,7 @@ fn api_prs_rerun(response: *http.Response, request: *const http.Request, app: *S
       return
     }
     number := try http.param(request, "number")
-    res := rerun_pr_failed_checks(dir, number)
+    res := rerun_pr_failed_workflows_core(dir, number)
     invalidate_pr_cache()
     st: u16 = 200
     if !res.ok { st = 400 }
@@ -793,15 +793,19 @@ fn api_git_file_action(response: *http.Response, request: *const http.Request, a
       try send_json_value<GitFileActionResponse>(response, 400, .{ ok: false, error: "unknown action (use stage, unstage, or discard)" })
       return
     }
-    if res.exit.code != 0 {
-      err_txt := strings.trim(res.errors)
-      if err_txt.len == 0 { err_txt = strings.trim(res.output) }
-      if err_txt.len == 0 { err_txt = "git command failed" }
-      try send_json_value<GitFileActionResponse>(response, 200, .{ ok: false, error: err_txt })
-      return
-    }
-    try send_json_value<GitFileActionResponse>(response, 200, .{ ok: true, error: "" })
+    try send_git_action_result(response, &res, "git command failed")
   }
+}
+
+fn send_git_action_result(response: *http.Response, res: *const CmdCaptured, fallback_err: str) !io.IoErr {
+  if res.exit.code != 0 {
+    err_txt := strings.trim(res.errors)
+    if err_txt.len == 0 { err_txt = strings.trim(res.output) }
+    if err_txt.len == 0 { err_txt = fallback_err }
+    try send_json_value<GitFileActionResponse>(response, 200, .{ ok: false, error: err_txt })
+    return
+  }
+  try send_json_value<GitFileActionResponse>(response, 200, .{ ok: true, error: "" })
 }
 
 fn api_git_branches(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
@@ -914,14 +918,7 @@ fn api_git_branch_action(response: *http.Response, request: *const http.Request,
       argv: [3]str = [git_exe, "switch", branch]
       res = run_lab_cmd(git_exe, argv[..], dir) catch .{ exit: .{ code: 1 }, output: "git switch failed" }
     }
-    if res.exit.code != 0 {
-      err_txt := strings.trim(res.errors)
-      if err_txt.len == 0 { err_txt = strings.trim(res.output) }
-      if err_txt.len == 0 { err_txt = "git switch failed" }
-      try send_json_value<GitFileActionResponse>(response, 200, .{ ok: false, error: err_txt })
-      return
-    }
-    try send_json_value<GitFileActionResponse>(response, 200, .{ ok: true, error: "" })
+    try send_git_action_result(response, &res, "git switch failed")
   }
 }
 
@@ -963,14 +960,7 @@ fn api_git_stash_action(response: *http.Response, request: *const http.Request, 
       try send_json_value<GitFileActionResponse>(response, 400, .{ ok: false, error: "unknown stash action (use push or pop)" })
       return
     }
-    if res.exit.code != 0 {
-      err_txt := strings.trim(res.errors)
-      if err_txt.len == 0 { err_txt = strings.trim(res.output) }
-      if err_txt.len == 0 { err_txt = "git stash failed" }
-      try send_json_value<GitFileActionResponse>(response, 200, .{ ok: false, error: err_txt })
-      return
-    }
-    try send_json_value<GitFileActionResponse>(response, 200, .{ ok: true, error: "" })
+    try send_git_action_result(response, &res, "git stash failed")
   }
 }
 
@@ -1103,14 +1093,7 @@ fn api_git_hunk_action(response: *http.Response, request: *const http.Request, a
       try send_json_value<GitFileActionResponse>(response, 400, .{ ok: false, error: "unknown hunk action (use stage or discard)" })
       return
     }
-    if res.exit.code != 0 {
-      err_txt := strings.trim(res.errors)
-      if err_txt.len == 0 { err_txt = strings.trim(res.output) }
-      if err_txt.len == 0 { err_txt = "git apply failed" }
-      try send_json_value<GitFileActionResponse>(response, 200, .{ ok: false, error: err_txt })
-      return
-    }
-    try send_json_value<GitFileActionResponse>(response, 200, .{ ok: true, error: "" })
+    try send_git_action_result(response, &res, "git apply failed")
   }
 }
 

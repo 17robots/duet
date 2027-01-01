@@ -9,8 +9,6 @@ import { ALL_WIDTH_PRESETS } from "./themes";
 import { copyTextToClipboard } from "./UserMessageBubble";
 import { ReadAloudBar } from "./VoiceInput";
 
-export type { ErrorNotice, ErrorNoticeOptions, PointerDragGhost, QuickSnoozeTarget, ToastState } from "./AppContext";
-
 // Lazy-loaded heavy modals to keep initial JS parse/eval minimal
 const CommandPalette = lazy(() => import("./CommandPalette"), { export: "CommandPalette" });
 const SnoozeModal = lazy(() => import("./SnoozeModal"), { export: "SnoozeModal" });

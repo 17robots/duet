@@ -107,9 +107,8 @@ function collectBindingNames(nameNode, out) {
 }
 
 function isTypePosition(node) {
-  let cur = node;
-  while (cur && cur.parent) {
-    const p = cur.parent;
+  if (node && node.parent) {
+    const p = node.parent;
     if (
       ts.isTypeNode(p) ||
       ts.isTypeAliasDeclaration(p) ||
@@ -119,25 +118,23 @@ function isTypePosition(node) {
     ) {
       return true;
     }
-    if (ts.isTypeOfExpression(p) && p.expression === cur) {
+    if (ts.isTypeOfExpression(p) && p.expression === node) {
       return false;
     }
     // Property name / label / binding declaration name are not value reads
-    if (ts.isPropertyAccessExpression(p) && p.name === cur) return true;
-    if (ts.isPropertyAssignment(p) && p.name === cur) return true;
-    if (ts.isMethodDeclaration(p) && p.name === cur) return true;
-    if (ts.isBindingElement(p) && (p.name === cur || p.propertyName === cur)) return true;
-    if (ts.isVariableDeclaration(p) && p.name === cur) return true;
-    if (ts.isParameter(p) && p.name === cur) return true;
-    if (ts.isFunctionDeclaration(p) && p.name === cur) return true;
-    if (ts.isClassDeclaration(p) && p.name === cur) return true;
+    if (ts.isPropertyAccessExpression(p) && p.name === node) return true;
+    if (ts.isPropertyAssignment(p) && p.name === node) return true;
+    if (ts.isMethodDeclaration(p) && p.name === node) return true;
+    if (ts.isBindingElement(p) && (p.name === node || p.propertyName === node)) return true;
+    if (ts.isVariableDeclaration(p) && p.name === node) return true;
+    if (ts.isParameter(p) && p.name === node) return true;
+    if (ts.isFunctionDeclaration(p) && p.name === node) return true;
+    if (ts.isClassDeclaration(p) && p.name === node) return true;
     if (ts.isImportSpecifier(p) || ts.isImportClause(p) || ts.isNamespaceImport(p)) return true;
-    if (ts.isJsxAttribute(p) && p.name === cur) return true;
-    if (ts.isLabeledStatement(p) && p.label === cur) return true;
-    if (ts.isBreakOrContinueStatement(p) && p.label === cur) return true;
+    if (ts.isJsxAttribute(p) && p.name === node) return true;
+    if (ts.isLabeledStatement(p) && p.label === node) return true;
+    if (ts.isBreakOrContinueStatement(p) && p.label === node) return true;
     if (ts.isExportSpecifier(p)) return true;
-    // Stop climbing once we leave the identifier's immediate parent
-    break;
   }
   // Also check if any ancestor is a TypeNode (e.g. `foo as Bar`, `Record<typeof X, Y>` — wait: `typeof X` IS a value query in TS type position, ignore types)
   let anc = node.parent;

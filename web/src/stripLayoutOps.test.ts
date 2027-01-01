@@ -1,4 +1,5 @@
 import { describe, expect, test } from "bun:test";
+import { normalizeWorkspaceSlug } from "@duet/core/triage";
 import { HOME_WS } from "./stripState";
 import {
   applyConsumeOrExpelWindow,
@@ -10,7 +11,6 @@ import {
   applyMoveWorkspaceTo,
   applyReorderColumnByDrop,
   applyToggleColumnTabbed,
-  normalizeWorkspaceSlug,
   type ColumnsByWs,
 } from "./stripLayoutOps";
 

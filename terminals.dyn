@@ -354,14 +354,15 @@ fn is_safe_ssh_target(t: str) bool {
 const WarmTerminalMaxAgeMs: i64 = 5 * 60 * 1000
 
 fn warm_terminal_worker_entry(args: *WarmTermArgs) {
+  if args == nil { return }
   eng := args.eng
+  if eng == nil { return }
   defer {
     sync.lock(&eng.term_lock)
     eng.warm_spawning = false
     broadcast_term_locked(eng)
     sync.unlock(&eng.term_lock)
   }
-  if eng == nil { return }
 
   region warm_work(label: "terminal.warm_spawn", limit: 256 * KiB) {
     cwd := mem.clone(strings.from_bytes(args.cwd_buf[..args.cwd_len]))

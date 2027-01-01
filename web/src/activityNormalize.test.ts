@@ -6,7 +6,7 @@ import {
   groupConsecutiveToolRuns,
   normalizeTimeline,
   summarizeActivityNatural,
-} from "./activityNormalize";
+} from "@duet/core/activity";
 import type { EventRecord, RunPromptRecord } from "./types";
 
 describe("activityNormalize", () => {

@@ -118,3 +118,25 @@ export function attachModalFocusTrap(
     }
   };
 }
+
+/**
+ * Traps focus inside a drawer/dialog and closes it on capture-phase Escape.
+ */
+export function attachDrawerFocusAndEscape(
+  container: HTMLElement | null | undefined,
+  onClose: () => void,
+): () => void {
+  const cleanupTrap = attachModalFocusTrap(container);
+  const onKey = (e: KeyboardEvent) => {
+    if (e.key === "Escape") {
+      e.preventDefault();
+      e.stopPropagation();
+      onClose();
+    }
+  };
+  window.addEventListener("keydown", onKey, true);
+  return () => {
+    window.removeEventListener("keydown", onKey, true);
+    cleanupTrap();
+  };
+}

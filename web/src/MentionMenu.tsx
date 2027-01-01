@@ -522,19 +522,17 @@ function parseComposerSegments(raw: string): ComposerSegment[] {
           break;
         }
       }
-      if (closeIdx >= 0 || lines.length > i + 1) {
-        foundCode = true;
-        segs.push({ kind: "text", text: textLines.join("\n") });
-        textLines = [];
-        const bodyLines = closeIdx >= 0 ? lines.slice(i + 1, closeIdx) : lines.slice(i + 1);
-        segs.push({
-          kind: "code",
-          lang: (openM[1] || "").trim(),
-          code: bodyLines.join("\n"),
-        });
-        i = closeIdx >= 0 ? closeIdx + 1 : lines.length;
-        continue;
-      }
+      foundCode = true;
+      segs.push({ kind: "text", text: textLines.join("\n") });
+      textLines = [];
+      const bodyLines = closeIdx >= 0 ? lines.slice(i + 1, closeIdx) : lines.slice(i + 1);
+      segs.push({
+        kind: "code",
+        lang: (openM[1] || "").trim(),
+        code: bodyLines.join("\n"),
+      });
+      i = closeIdx >= 0 ? closeIdx + 1 : lines.length;
+      continue;
     }
     textLines.push(lines[i]);
     i += 1;

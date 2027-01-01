@@ -453,6 +453,14 @@ function isMonospaceFont(fontFamily: string): boolean {
   }
 }
 
+function resolveThreadFontPx(prefs: AppearancePrefs): number {
+  return (
+    prefs.threadFontSize ??
+    prefs.uiFontSize ??
+    (prefs.fontScale === "compact" ? 12.5 : prefs.fontScale === "comfortable" ? 14.5 : 13.5)
+  );
+}
+
 export function ThemeEditorModal(props: ThemeEditorModalProps) {
   let dialogRef: HTMLDivElement | undefined;
   const [tab, setTab] = createSignal<StudioTab>("palette");
@@ -642,7 +650,6 @@ export function ThemeEditorModal(props: ThemeEditorModalProps) {
       setQuickBg(getVarValue("--canvas", "#11131a"));
       setQuickAccent(getVarValue("--accent", "#7dd3fc"));
       setImportMsg("");
-      return attachModalFocusTrap(dialogRef);
     },
   );
 
@@ -708,7 +715,8 @@ export function ThemeEditorModal(props: ThemeEditorModalProps) {
     },
   );
 
-  // Escape to close when modal is open & not inspecting
+  // Escape to close & focus trap when modal is open & not inspecting
+  // (re-attaches cleanly whenever inspecting unmounts/remounts dialogRef)
   createEffect(
     () => [props.open, inspecting()] as const,
     ([isOpen, isInspect]) => {
@@ -720,7 +728,11 @@ export function ThemeEditorModal(props: ThemeEditorModalProps) {
         }
       };
       window.addEventListener("keydown", onKey);
-      return () => window.removeEventListener("keydown", onKey);
+      const cleanupTrap = attachModalFocusTrap(dialogRef);
+      return () => {
+        window.removeEventListener("keydown", onKey);
+        cleanupTrap();
+      };
     },
   );
 
@@ -1145,14 +1157,7 @@ export function ThemeEditorModal(props: ThemeEditorModalProps) {
                       <strong>Thread Text</strong>
                       <div style="display:flex;align-items:center;gap:6px;">
                         <span style="font-family:var(--mono);color:var(--accent);">
-                          {props.prefs.threadFontSize ??
-                            props.prefs.uiFontSize ??
-                            (props.prefs.fontScale === "compact"
-                              ? 12.5
-                              : props.prefs.fontScale === "comfortable"
-                                ? 14.5
-                                : 13.5)}
-                          px
+                          {resolveThreadFontPx(props.prefs)}px
                         </span>
                         <Show when={props.prefs.threadFontSize !== undefined}>
                           <button
@@ -1191,15 +1196,7 @@ export function ThemeEditorModal(props: ThemeEditorModalProps) {
                       min="11"
                       max="20"
                       step="0.5"
-                      value={
-                        props.prefs.threadFontSize ??
-                        props.prefs.uiFontSize ??
-                        (props.prefs.fontScale === "compact"
-                          ? 12.5
-                          : props.prefs.fontScale === "comfortable"
-                            ? 14.5
-                            : 13.5)
-                      }
+                      value={resolveThreadFontPx(props.prefs)}
                       onInput={(e) =>
                         props.onUpdatePrefs({ threadFontSize: Number(e.currentTarget.value) })
                       }
@@ -1405,15 +1402,7 @@ export function ThemeEditorModal(props: ThemeEditorModalProps) {
                   <div style="padding:10px;border-radius:8px;border:1px solid var(--border);background:var(--surface);">
                     <div style="font-size:10px;color:var(--text-muted);margin-bottom:4px;">THREAD &amp; COMPOSER PREVIEW</div>
                     <div
-                      style={`font-family:${sanitizeFontFamily(props.prefs.threadFont) || sanitizeFontFamily(props.prefs.uiFont) || "var(--sans)"};font-size:${
-                        props.prefs.threadFontSize ??
-                        props.prefs.uiFontSize ??
-                        (props.prefs.fontScale === "compact"
-                          ? 12.5
-                          : props.prefs.fontScale === "comfortable"
-                            ? 14.5
-                            : 13.5)
-                      }px;line-height:${
+                      style={`font-family:${sanitizeFontFamily(props.prefs.threadFont) || sanitizeFontFamily(props.prefs.uiFont) || "var(--sans)"};font-size:${resolveThreadFontPx(props.prefs)}px;line-height:${
                         props.prefs.threadLineHeight === "tight"
                           ? 1.45
                           : props.prefs.threadLineHeight === "airy"

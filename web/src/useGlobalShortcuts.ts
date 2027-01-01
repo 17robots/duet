@@ -163,6 +163,22 @@ export function attachGlobalShortcutsAndLifecycle(
   let ctrlPeekTimer: number | null = null;
   let altPeekTimer: number | null = null;
 
+  const resetCtrlPeek = () => {
+    if (ctrlPeekTimer) {
+      window.clearTimeout(ctrlPeekTimer);
+      ctrlPeekTimer = null;
+    }
+    if (deps.ctrlPeek()) deps.setCtrlPeek(false);
+  };
+
+  const resetAltPeek = () => {
+    if (altPeekTimer) {
+      window.clearTimeout(altPeekTimer);
+      altPeekTimer = null;
+    }
+    if (deps.altPeek()) deps.setAltPeek(false);
+  };
+
   // Only tick the live duration clock when visible and at least one run is active (1s cadence)
   let hiddenAt = 0;
   let lastWakeSyncAt = 0;
@@ -417,39 +433,39 @@ export function attachGlobalShortcutsAndLifecycle(
           inDiff || targetEl?.closest(".files-pane") || curPaneId?.startsWith("diff-") || curPaneId?.startsWith("files-"),
         );
         const inTermPane = Boolean(inTerminal || curPaneId?.startsWith("term-"));
-        if (inTermPane) {
-          if (isReset) {
-            deps.updateAppearance({ terminalFontSize: undefined });
-            deps.showToast?.("Terminal font size: Default (13px)");
-          } else {
-            const base = cur.terminalFontSize ?? 13;
-            const next = Math.round(Math.min(18, Math.max(11, base + (isInc ? 0.5 : -0.5))) * 2) / 2;
-            deps.updateAppearance({ terminalFontSize: next });
-            deps.showToast?.(`Terminal font size: ${next}px`);
-          }
-        } else if (inCodePane) {
-          if (isReset) {
-            deps.updateAppearance({ codeFontSize: undefined });
-            deps.showToast?.("Code & diffs font size: Default (12.5px)");
-          } else {
-            const base = cur.codeFontSize ?? 12.5;
-            const next = Math.round(Math.min(18, Math.max(11, base + (isInc ? 0.5 : -0.5))) * 2) / 2;
-            deps.updateAppearance({ codeFontSize: next });
-            deps.showToast?.(`Code & diffs font size: ${next}px`);
-          }
+        const fontCfg = inTermPane
+          ? {
+              key: "terminalFontSize" as const,
+              base: cur.terminalFontSize ?? 13,
+              max: 18,
+              label: "Terminal font size",
+              resetSuffix: "Default (13px)",
+            }
+          : inCodePane
+            ? {
+                key: "codeFontSize" as const,
+                base: cur.codeFontSize ?? 12.5,
+                max: 18,
+                label: "Code & diffs font size",
+                resetSuffix: "Default (12.5px)",
+              }
+            : {
+                key: "threadFontSize" as const,
+                base:
+                  cur.threadFontSize ??
+                  cur.uiFontSize ??
+                  (cur.fontScale === "compact" ? 12.5 : cur.fontScale === "comfortable" ? 14.5 : 13.5),
+                max: 20,
+                label: "Thread text size",
+                resetSuffix: "Default",
+              };
+        if (isReset) {
+          deps.updateAppearance({ [fontCfg.key]: undefined });
+          deps.showToast?.(`${fontCfg.label}: ${fontCfg.resetSuffix}`);
         } else {
-          if (isReset) {
-            deps.updateAppearance({ threadFontSize: undefined });
-            deps.showToast?.("Thread text size: Default");
-          } else {
-            const base =
-              cur.threadFontSize ??
-              cur.uiFontSize ??
-              (cur.fontScale === "compact" ? 12.5 : cur.fontScale === "comfortable" ? 14.5 : 13.5);
-            const next = Math.round(Math.min(20, Math.max(11, base + (isInc ? 0.5 : -0.5))) * 2) / 2;
-            deps.updateAppearance({ threadFontSize: next });
-            deps.showToast?.(`Thread text size: ${next}px`);
-          }
+          const next = Math.round(Math.min(fontCfg.max, Math.max(11, fontCfg.base + (isInc ? 0.5 : -0.5))) * 2) / 2;
+          deps.updateAppearance({ [fontCfg.key]: next });
+          deps.showToast?.(`${fontCfg.label}: ${next}px`);
         }
         return;
       }
@@ -681,11 +697,7 @@ export function attachGlobalShortcutsAndLifecycle(
       }, 65);
       return;
     } else if (e.key !== "Control") {
-      if (ctrlPeekTimer) {
-        window.clearTimeout(ctrlPeekTimer);
-        ctrlPeekTimer = null;
-      }
-      if (deps.ctrlPeek()) deps.setCtrlPeek(false);
+      resetCtrlPeek();
     }
 
     // Hold Alt (alone) briefly to peek the vertical 0..9 workspace sidebar & badges (65ms — instant feel, zero chord flicker)
@@ -707,11 +719,7 @@ export function attachGlobalShortcutsAndLifecycle(
       }, 65);
       return;
     } else if (e.key !== "Alt" && !e.altKey) {
-      if (altPeekTimer) {
-        window.clearTimeout(altPeekTimer);
-        altPeekTimer = null;
-      }
-      if (deps.altPeek()) deps.setAltPeek(false);
+      resetAltPeek();
     }
 
     // Alt+1..9 quick jump to project workspace vertically by index (Alt+0 = Home)
@@ -1066,33 +1074,13 @@ export function attachGlobalShortcutsAndLifecycle(
   };
 
   const clearModifierPeeks = () => {
-    if (ctrlPeekTimer) {
-      window.clearTimeout(ctrlPeekTimer);
-      ctrlPeekTimer = null;
-    }
-    if (deps.ctrlPeek()) deps.setCtrlPeek(false);
-    if (altPeekTimer) {
-      window.clearTimeout(altPeekTimer);
-      altPeekTimer = null;
-    }
-    if (deps.altPeek()) deps.setAltPeek(false);
+    resetCtrlPeek();
+    resetAltPeek();
   };
 
   const onKeyUp = (e: KeyboardEvent) => {
-    if (e.key === "Control" || !e.ctrlKey) {
-      if (ctrlPeekTimer) {
-        window.clearTimeout(ctrlPeekTimer);
-        ctrlPeekTimer = null;
-      }
-      if (deps.ctrlPeek()) deps.setCtrlPeek(false);
-    }
-    if (e.key === "Alt" || !e.altKey) {
-      if (altPeekTimer) {
-        window.clearTimeout(altPeekTimer);
-        altPeekTimer = null;
-      }
-      if (deps.altPeek()) deps.setAltPeek(false);
-    }
+    if (e.key === "Control" || !e.ctrlKey) resetCtrlPeek();
+    if (e.key === "Alt" || !e.altKey) resetAltPeek();
   };
 
   // Bubble-phase guard so unhandled Left/Right arrows (plain or modified, including

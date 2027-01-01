@@ -35,8 +35,8 @@ import {
   applyMoveWorkspaceTo,
   applyReorderColumnByDrop,
   applyToggleColumnTabbed,
-  normalizeWorkspaceSlug,
 } from "./stripLayoutOps";
+import { normalizeWorkspaceSlug } from "@duet/core/triage";
 import { createDesktopPointerDrag } from "./pointerDrag";
 import {
   type QueuedByRunMap,
@@ -50,7 +50,7 @@ import {
   reorderQueuedList,
   saveQueuedByRun,
 } from "./queuedMessages";
-import { shallowRecordEquals } from "./streamMerge";
+import { shallowRecordEquals } from "@duet/core/stream";
 import { type NavItem, WorkspaceNavigator } from "./WorkspaceNavigator";
 import {
   HOME_FEED_SCOPE_STORAGE_KEY,
@@ -227,10 +227,6 @@ import {
 } from "./types";
 
 export function App() {
-  return <AppMain />;
-}
-
-function AppMain() {
   let machineSwitchSeq = 0;
   let switchingMachine = false;
   let pendingSwitchHostId: string | null | undefined = undefined;
@@ -415,7 +411,6 @@ function AppMain() {
       ? savedLayout.activeWorkspace
       : "main",
   );
-  const [wsEnterDir] = createSignal<"" | "up" | "down">("");
   const setActiveWorkspace = (next: string | ((prev: string) => string)) => {
     const prev = activeWorkspace();
     const target = typeof next === "function" ? next(prev) : next;
@@ -1223,11 +1218,9 @@ function AppMain() {
 
   // Modes: Normal Workspace Strip | Single-Thread Focus Mode (Alt+F) | Expanded-Out Overview (Alt+O)
   const [overviewMode, setOverviewMode] = createSignal(false);
-  const [, setOverviewMounted] = createSignal(false);
   const [overviewClosing, setOverviewClosing] = createSignal(false);
   const [overviewAnim, setOverviewAnim] = createSignal(false);
   const [overviewSettled, setOverviewSettled] = createSignal(false);
-  const [, setOvExitOrigin] = createSignal<string>("");
   let overviewCloseTimer: ReturnType<typeof setTimeout> | null = null;
   let overviewSettleTimer: ReturnType<typeof setTimeout> | null = null;
   const [zenFocusMode, setZenFocusMode] = createSignal(false);
@@ -1526,7 +1519,6 @@ function AppMain() {
   const [vtabsPinned, setVtabsPinned] = createSignal(initialNavPinned);
   const effectiveNavPinned = createMemo(() => !isMobileViewport() && vtabsPinned());
   const [vtabsHoverPeek, setVtabsHoverPeek] = createSignal(false);
-  const [, setVtabsMounted] = createSignal(true);
   let vtabsHoverTimer: number | null = null;
   let vtabsHoverSuppressUntil = 0;
 
@@ -1553,7 +1545,6 @@ function AppMain() {
       window.clearTimeout(vtabsHoverTimer);
       vtabsHoverTimer = null;
     }
-    setVtabsMounted(true);
     setVtabsHoverPeek(true);
   };
 
@@ -2102,7 +2093,6 @@ function AppMain() {
       });
       return {
         runs: res.runs,
-        activeCount: res.liveCount,
         liveCount: res.liveCount,
         allOpenCount: res.allOpenCount,
       };
@@ -2110,7 +2100,6 @@ function AppMain() {
     {
       equals: (a, b) => {
         if (
-          a.activeCount !== b.activeCount ||
           a.liveCount !== b.liveCount ||
           a.allOpenCount !== b.allOpenCount ||
           a.runs.length !== b.runs.length
@@ -2859,8 +2848,6 @@ function AppMain() {
       }
       if (isOv) {
         setOverviewClosing(false);
-        setOvExitOrigin("");
-        setOverviewMounted(true);
         scrollOvToTarget(activeWorkspace(), focusedColId(), true);
         if (appearance().motion === "reduced") {
           setOverviewAnim(false);
@@ -2883,15 +2870,12 @@ function AppMain() {
         if (appearance().motion === "reduced") {
           setOverviewAnim(false);
           setOverviewClosing(false);
-          setOverviewMounted(false);
         } else {
           setOverviewAnim(true);
           setOverviewClosing(true);
           overviewCloseTimer = setTimeout(() => {
             setOverviewAnim(false);
             setOverviewClosing(false);
-            setOverviewMounted(false);
-            setOvExitOrigin("");
             overviewCloseTimer = null;
           }, 220);
         }
@@ -2912,18 +2896,6 @@ function AppMain() {
 
   const selectOverviewColumn = (targetWs: string, targetColId: string) => {
     const wasOverview = overviewMode();
-    // Anchor the overview zoom-out directly toward the clicked window card
-    const ovEl = ovContainerRef;
-    const slotEl = ovSlotRefs.get(targetColId);
-    if (ovEl && slotEl && slotEl.isConnected) {
-      const ovR = ovEl.getBoundingClientRect();
-      const slR = slotEl.getBoundingClientRect();
-      if (ovR.width > 0 && ovR.height > 0) {
-        const px = Math.max(8, Math.min(92, Math.round(((slR.left + slR.width / 2 - ovR.left) / ovR.width) * 100)));
-        const py = Math.max(8, Math.min(92, Math.round(((slR.top + slR.height / 2 - ovR.top) / ovR.height) * 100)));
-        setOvExitOrigin(`${px}% ${py}%`);
-      }
-    }
     const targetCol = columnsForWorkspace(targetWs).find((c) => c.id === targetColId);
     if (targetCol && !targetCol.collapsed) {
       for (const id of targetCol.runIds) {
@@ -8656,6 +8628,8 @@ function AppMain() {
     let hasDiff = false;
     let hasFiles = false;
     let hasPreview = false;
+    let warnStatus = "";
+    let errStatus = "";
     for (const rid of col.runIds) {
       if (rid.startsWith("draft-")) continue;
       if (rid.startsWith("term-")) {
@@ -8677,10 +8651,17 @@ function AppMain() {
       }
       const st = getRunDetail(rid)?.run.status ?? runsById().get(rid)?.status;
       if (st === "waiting_approval") return "waiting_approval";
+      if (st === "waiting_input" || st === "rate_limited") {
+        if (!warnStatus) warnStatus = st;
+      }
       if (st === "running") hasRunning = true;
       if (st === "completed") hasDone = true;
-      if (st === "failed" || st === "rejected") return st;
+      if (st === "failed" || st === "rejected") {
+        if (!errStatus) errStatus = st;
+      }
     }
+    if (warnStatus) return warnStatus;
+    if (errStatus) return errStatus;
     if (hasRunning) return "running";
     if (hasDone) return "completed";
     if (hasShell) return "shell";
@@ -9358,14 +9339,14 @@ function AppMain() {
       label: string;
       hint?: string;
       danger?: boolean;
-      divider?: boolean;
+      sep?: boolean;
       onSelect: () => void;
     }> = [];
     if (card.kind === "draft") {
       items.push(
         { label: "Open in side-peek", onSelect: () => openBoardPeek({ kind: "draft", id: card.id, openedColumn: card.column }) },
         { label: "Send & launch now", onSelect: () => launchBoardDraft(card.id) },
-        { label: "Discard draft", danger: true, divider: true, onSelect: () => discardBoardDraft(card.id) },
+        { label: "Discard draft", danger: true, sep: true, onSelect: () => discardBoardDraft(card.id) },
       );
     } else if (card.run) {
       const r = card.run;
@@ -9379,7 +9360,7 @@ function AppMain() {
         {
           label: "Side chat in split peek",
           hint: "Alt+S",
-          divider: true,
+          sep: true,
           onSelect: () => {
             openBoardPeek({ kind: "run", id: r.id, openedColumn: card.column });
             openBoardCompanionSideChat(r.id);
@@ -9395,7 +9376,7 @@ function AppMain() {
         },
         {
           label: card.pinned ? "Unpin thread" : "Pin thread",
-          divider: true,
+          sep: true,
           onSelect: () => updateRunMetaAction(r.id, { pinned: !card.pinned }),
         },
       );
@@ -9405,9 +9386,9 @@ function AppMain() {
         items.push({ label: "Snooze…", hint: "Alt+Shift+S", onSelect: () => snoozeBoardRun(r) });
       }
       if (card.column === "done") {
-        items.push({ label: "Restore from Done", divider: true, onSelect: () => restoreBoardRun(r.id) });
+        items.push({ label: "Restore from Done", sep: true, onSelect: () => restoreBoardRun(r.id) });
       } else {
-        items.push({ label: "Move to Done (archive)", hint: "Alt+W", danger: true, divider: true, onSelect: () => archiveBoardRun(r.id) });
+        items.push({ label: "Move to Done (archive)", hint: "Alt+W", danger: true, sep: true, onSelect: () => archiveBoardRun(r.id) });
       }
     }
     openContextMenu(e, card.title.slice(0, 36), items);
@@ -9832,6 +9813,36 @@ function AppMain() {
     jumpToRun(rec);
   };
 
+  const steerOrSpawnDraft = (
+    wsName: string,
+    prompt: string,
+    toastMsg: string,
+    opts?: { preferredRunId?: string; forceRefresh?: boolean },
+  ) => {
+    setZenFocusMode(false);
+    const targetRunId =
+      opts?.preferredRunId && !isVirtualPaneId(opts.preferredRunId)
+        ? opts.preferredRunId
+        : (columnsByWs()[wsName] ?? [])
+            .flatMap((c) => c.runIds)
+            .find((id) => !isVirtualPaneId(id));
+    if (targetRunId) {
+      void api
+        .steerRun(
+          targetRunId,
+          prompt,
+          wsDefaultModelPref(wsName).provider || defaultProvider(),
+        )
+        .then(() => {
+          showToast(toastMsg);
+          void ensureRunDetail(targetRunId, opts?.forceRefresh);
+        })
+        .catch(() => spawnDraftColumn("quick", wsName, prompt));
+    } else {
+      spawnDraftColumn("quick", wsName, prompt);
+    }
+  };
+
   const renderColumnInner = (
     col: () => StripColumn,
     ws: () => string,
@@ -10006,31 +10017,13 @@ function AppMain() {
                                   spawnDiffColumn(ws(), dir, col().id);
                                 }}
                                 onFixCi={(prompt) => {
-                                  setZenFocusMode(false);
-                                  const srcId =
+                                  const preferredRunId =
                                     prInfo().sourceRunId ||
                                     (col().id === "board-peek-companion" ? boardPeekTarget()?.id : undefined);
-                                  const targetRunId =
-                                    srcId && !isVirtualPaneId(srcId)
-                                      ? srcId
-                                      : (columnsByWs()[ws()] ?? [])
-                                          .flatMap((c) => c.runIds)
-                                          .find((id) => !isVirtualPaneId(id));
-                                  if (targetRunId) {
-                                    void api
-                                      .steerRun(
-                                        targetRunId,
-                                        prompt,
-                                        wsDefaultModelPref(ws()).provider || defaultProvider(),
-                                      )
-                                      .then(() => {
-                                        showToast("Sent CI fix prompt to thread");
-                                        void ensureRunDetail(targetRunId, true);
-                                      })
-                                      .catch(() => spawnDraftColumn("quick", ws(), prompt));
-                                  } else {
-                                    spawnDraftColumn("quick", ws(), prompt);
-                                  }
+                                  steerOrSpawnDraft(ws(), prompt, "Sent CI fix prompt to thread", {
+                                    preferredRunId,
+                                    forceRefresh: true,
+                                  });
                                 }}
                                 onOpenRun={(targetRunId) => {
                                   setZenFocusMode(false);
@@ -10187,28 +10180,11 @@ function AppMain() {
                                 onCycleWidth={() => cycleColumnWidth(col().id, ws())}
                                 onConsumeRight={() => consumeRightColumn(col().id, ws())}
                                 onExpel={() => expelPane(col().id, rid(), ws())}
-                                onSpawnChatWithPrompt={(prompt) => {
-                                  setZenFocusMode(false);
-                                  const wsCols = columnsByWs()[ws()] ?? [];
-                                  const targetRunId = wsCols
-                                    .flatMap((c) => c.runIds)
-                                    .find((id) => !isVirtualPaneId(id));
-                                  if (targetRunId) {
-                                    void api
-                                      .steerRun(
-                                        targetRunId,
-                                        prompt,
-                                        wsDefaultModelPref(ws()).provider || defaultProvider(),
-                                      )
-                                      .then(() => {
-                                        showToast("Sent preview context to active thread");
-                                        void ensureRunDetail(targetRunId, true);
-                                      })
-                                      .catch(() => spawnDraftColumn("quick", ws(), prompt));
-                                  } else {
-                                    spawnDraftColumn("quick", ws(), prompt);
-                                  }
-                                }}
+                                onSpawnChatWithPrompt={(prompt) =>
+                                  steerOrSpawnDraft(ws(), prompt, "Sent preview context to active thread", {
+                                    forceRefresh: true,
+                                  })
+                                }
                                 onClosePane={() => {
                                   setZenFocusMode(false);
                                   closePane(col().id, rid(), ws());
@@ -10245,29 +10221,9 @@ function AppMain() {
                                 onCycleWidth={() => cycleColumnWidth(col().id, ws())}
                                 onConsumeRight={() => consumeRightColumn(col().id, ws())}
                                 onExpel={() => expelPane(col().id, rid(), ws())}
-                                onSpawnChatWithPrompt={(prompt) => {
-                                  setZenFocusMode(false);
-                                  // If an open thread exists in this workspace, steer it directly; otherwise open a draft.
-                                  const wsCols = columnsByWs()[ws()] ?? [];
-                                  const targetRunId = wsCols
-                                    .flatMap((c) => c.runIds)
-                                    .find((id) => !isVirtualPaneId(id));
-                                  if (targetRunId) {
-                                    void api
-                                      .steerRun(
-                                        targetRunId,
-                                        prompt,
-                                        wsDefaultModelPref(ws()).provider || defaultProvider(),
-                                      )
-                                      .then(() => {
-                                        showToast("Sent file context to active thread");
-                                        void ensureRunDetail(targetRunId);
-                                      })
-                                      .catch(() => spawnDraftColumn("quick", ws(), prompt));
-                                  } else {
-                                    spawnDraftColumn("quick", ws(), prompt);
-                                  }
-                                }}
+                                onSpawnChatWithPrompt={(prompt) =>
+                                  steerOrSpawnDraft(ws(), prompt, "Sent file context to active thread")
+                                }
                                 onClosePane={() => {
                                   setZenFocusMode(false);
                                   if (col().id === "board-peek-companion") {
@@ -10338,29 +10294,9 @@ function AppMain() {
                                 onCycleWidth={() => cycleColumnWidth(col().id, ws())}
                                 onConsumeRight={() => consumeRightColumn(col().id, ws())}
                                 onExpel={() => expelPane(col().id, rid(), ws())}
-                                onSpawnChatWithPrompt={(prompt) => {
-                                  setZenFocusMode(false);
-                                  // If an open thread exists in this workspace, steer it directly; otherwise open a draft.
-                                  const wsCols = columnsByWs()[ws()] ?? [];
-                                  const targetRunId = wsCols
-                                    .flatMap((c) => c.runIds)
-                                    .find((id) => !isVirtualPaneId(id));
-                                  if (targetRunId) {
-                                    void api
-                                      .steerRun(
-                                        targetRunId,
-                                        prompt,
-                                        wsDefaultModelPref(ws()).provider || defaultProvider(),
-                                      )
-                                      .then(() => {
-                                        showToast("Sent file context to active thread");
-                                        void ensureRunDetail(targetRunId);
-                                      })
-                                      .catch(() => spawnDraftColumn("quick", ws(), prompt));
-                                  } else {
-                                    spawnDraftColumn("quick", ws(), prompt);
-                                  }
-                                }}
+                                onSpawnChatWithPrompt={(prompt) =>
+                                  steerOrSpawnDraft(ws(), prompt, "Sent file context to active thread")
+                                }
                                 onWorktreeMerged={(mergedRunId) => {
                                   void maybeAutoSettleOnMerge({
                                     runId: mergedRunId,
@@ -12099,7 +12035,6 @@ function AppMain() {
                 return (
             <div
               class={`${isWsActive() ? "ws-strip" : "ws-strip-warm"} ${wsCols().length <= 1 ? "single-col" : ""} ${isCenterSingle() ? "center-single" : ""}`}
-              data-ws-dir={wsEnterDir() || undefined}
               ref={(el) => {
                 registerElRef(stripRefs, stripWs(), el);
                 if (isWsActive()) requestAnimationFrame(() => syncStripInnerWidth());

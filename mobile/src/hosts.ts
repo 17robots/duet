@@ -66,10 +66,6 @@ export async function deleteHostData(hostId: string): Promise<void> {
   ]);
 }
 
-export async function deleteHostToken(hostId: string): Promise<void> {
-  await deleteHostData(hostId);
-}
-
 async function readHostToken(hostId: string): Promise<{ token: string | null; failed: boolean }> {
   const cur = await safeGetItem(hostTokenKey(hostId), TOKEN_STORE_OPTS);
   if (cur.value) return { token: cur.value, failed: false };
@@ -274,15 +270,6 @@ function parseIpv4Octets(host: string): [number, number, number, number] | null 
   return [a, b, c, d];
 }
 
-function isIpv4TailscaleOrLoopback(host: string): boolean {
-  const ip = parseIpv4Octets(host);
-  if (!ip) return false;
-  const [a, b] = ip;
-  if (a === 127) return true; // Loopback 127.0.0.0/8
-  if (a === 100 && b >= 64 && b <= 127) return true; // Tailscale CGNAT 100.64.0.0/10
-  return false;
-}
-
 function isIpv4Rfc1918(host: string): boolean {
   const ip = parseIpv4Octets(host);
   if (!ip) return false;
@@ -304,24 +291,6 @@ function isIpv4PrivateOrTailscaleOrLoopback(host: string): boolean {
   if (a === 100 && b >= 64 && b <= 127) return true; // Tailscale CGNAT 100.64.0.0/10
   if (a === 169 && b === 254) return true; // Link-local
   return false;
-}
-
-export function isTailscaleOrLoopbackHostname(rawHostname: string): boolean {
-  const h = rawHostname.trim().toLowerCase().replace(/^\[|\]$/g, "");
-  if (!h) return false;
-  if (h === "localhost" || h === "::1" || h === "0:0:0:0:0:0:0:1") return true;
-  if (isIpv4TailscaleOrLoopback(h)) return true;
-  if (h.endsWith(".ts.net")) return true;
-  return false;
-}
-
-export function isTailscaleOrLoopbackUrl(rawUrl: string): boolean {
-  try {
-    const p = new URL(rawUrl);
-    return isTailscaleOrLoopbackHostname(p.hostname);
-  } catch {
-    return false;
-  }
 }
 
 export function isRfc1918LanUrl(rawUrl: string): boolean {
@@ -391,11 +360,6 @@ export function isInsecureSecretTransport(rawUrl: string): boolean {
   } catch {
     return true;
   }
-}
-
-/** True only when transport is TLS (https://) or loopback (127.0.0.0/8, ::1, localhost). */
-export function isEncryptedTransport(rawUrl: string): boolean {
-  return !isInsecureSecretTransport(rawUrl);
 }
 
 export function normalizeBaseUrl(raw: string): string {

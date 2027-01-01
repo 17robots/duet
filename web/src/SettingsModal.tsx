@@ -255,6 +255,57 @@ export interface SettingsModalProps {
   onRefreshRuns?: () => void;
 }
 
+function FontSizeStepper(props: {
+  value: number;
+  min: number;
+  max: number;
+  label: string;
+  hasCustom: boolean;
+  resetTitle?: string;
+  onChange: (next: number) => void;
+  onReset: () => void;
+}) {
+  const step = (delta: number) => {
+    const next = Math.round(Math.min(props.max, Math.max(props.min, props.value + delta)) * 2) / 2;
+    props.onChange(next);
+  };
+  return (
+    <div style="display:inline-flex;align-items:center;gap:4px;">
+      <button
+        type="button"
+        class="mini-btn"
+        title={`Decrease ${props.label}`}
+        disabled={props.value <= props.min}
+        onClick={() => step(-0.5)}
+      >
+        −
+      </button>
+      <span style="min-width:42px;text-align:center;font-family:var(--mono);font-size:11.5px;color:var(--text);">
+        {props.value}px
+      </span>
+      <button
+        type="button"
+        class="mini-btn"
+        title={`Increase ${props.label}`}
+        disabled={props.value >= props.max}
+        onClick={() => step(0.5)}
+      >
+        +
+      </button>
+      <Show when={props.hasCustom}>
+        <button
+          type="button"
+          class="mini-btn"
+          title={props.resetTitle}
+          onClick={() => props.onReset()}
+        >
+          Reset
+        </button>
+      </Show>
+    </div>
+  );
+}
+
 export function SettingsModal(props: SettingsModalProps) {
   const [tab, setTab] = createSignal<SettingsTabId>("general");
   const [saveMsg, setSaveMsg] = createSignal<{ ok: boolean; text: string } | null>(null);
@@ -2267,12 +2318,6 @@ export function SettingsModal(props: SettingsModalProps) {
                             : props.appearance.fontScale === "comfortable"
                               ? 14.5
                               : 13.5);
-                        const stepThreadPx = (delta: number) => {
-                          const next = Math.round(
-                            Math.min(20, Math.max(11, effectiveThreadPx() + delta)) * 2,
-                          ) / 2;
-                          props.onUpdateAppearance({ threadFontSize: next });
-                        };
                         return (
                           <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;justify-content:flex-end;">
                             <div class="segmented-group">
@@ -2297,43 +2342,16 @@ export function SettingsModal(props: SettingsModalProps) {
                                 </button>
                               ))}
                             </div>
-                            <div style="display:inline-flex;align-items:center;gap:4px;">
-                              <button
-                                type="button"
-                                class="mini-btn"
-                                title="Decrease thread text size"
-                                disabled={effectiveThreadPx() <= 11}
-                                onClick={() => stepThreadPx(-0.5)}
-                              >
-                                −
-                              </button>
-                              <span
-                                style="min-width:42px;text-align:center;font-family:var(--mono);font-size:11.5px;color:var(--text);"
-                              >
-                                {effectiveThreadPx()}px
-                              </span>
-                              <button
-                                type="button"
-                                class="mini-btn"
-                                title="Increase thread text size"
-                                disabled={effectiveThreadPx() >= 20}
-                                onClick={() => stepThreadPx(0.5)}
-                              >
-                                +
-                              </button>
-                              <Show when={props.appearance.threadFontSize !== undefined}>
-                                <button
-                                  type="button"
-                                  class="mini-btn"
-                                  title="Reset thread text size to follow Interface Scale"
-                                  onClick={() =>
-                                    props.onUpdateAppearance({ threadFontSize: undefined })
-                                  }
-                                >
-                                  Reset
-                                </button>
-                              </Show>
-                            </div>
+                            <FontSizeStepper
+                              value={effectiveThreadPx()}
+                              min={11}
+                              max={20}
+                              label="thread text size"
+                              hasCustom={props.appearance.threadFontSize !== undefined}
+                              resetTitle="Reset thread text size to follow Interface Scale"
+                              onChange={(next) => props.onUpdateAppearance({ threadFontSize: next })}
+                              onReset={() => props.onUpdateAppearance({ threadFontSize: undefined })}
+                            />
                           </div>
                         );
                       })()}
@@ -2369,93 +2387,29 @@ export function SettingsModal(props: SettingsModalProps) {
                       title="Code & Diffs Font Size"
                       description="Font size for markdown code blocks, diffs, and file previews (11–18px)."
                     >
-                      {(() => {
-                        const codePx = () => props.appearance.codeFontSize ?? 12.5;
-                        const stepCodePx = (delta: number) => {
-                          const next = Math.round(Math.min(18, Math.max(11, codePx() + delta)) * 2) / 2;
-                          props.onUpdateAppearance({ codeFontSize: next });
-                        };
-                        return (
-                          <div style="display:inline-flex;align-items:center;gap:4px;">
-                            <button
-                              type="button"
-                              class="mini-btn"
-                              title="Decrease code font size"
-                              disabled={codePx() <= 11}
-                              onClick={() => stepCodePx(-0.5)}
-                            >
-                              −
-                            </button>
-                            <span style="min-width:42px;text-align:center;font-family:var(--mono);font-size:11.5px;color:var(--text);">
-                              {codePx()}px
-                            </span>
-                            <button
-                              type="button"
-                              class="mini-btn"
-                              title="Increase code font size"
-                              disabled={codePx() >= 18}
-                              onClick={() => stepCodePx(0.5)}
-                            >
-                              +
-                            </button>
-                            <Show when={props.appearance.codeFontSize !== undefined}>
-                              <button
-                                type="button"
-                                class="mini-btn"
-                                onClick={() => props.onUpdateAppearance({ codeFontSize: undefined })}
-                              >
-                                Reset
-                              </button>
-                            </Show>
-                          </div>
-                        );
-                      })()}
+                      <FontSizeStepper
+                        value={props.appearance.codeFontSize ?? 12.5}
+                        min={11}
+                        max={18}
+                        label="code font size"
+                        hasCustom={props.appearance.codeFontSize !== undefined}
+                        onChange={(next) => props.onUpdateAppearance({ codeFontSize: next })}
+                        onReset={() => props.onUpdateAppearance({ codeFontSize: undefined })}
+                      />
                     </SettingsOptRow>
                     <SettingsOptRow
                       title="Terminal Font Size"
                       description="Font size for embedded PTY terminals (11–18px)."
                     >
-                      {(() => {
-                        const termPx = () => props.appearance.terminalFontSize ?? 13;
-                        const stepTermPx = (delta: number) => {
-                          const next = Math.round(Math.min(18, Math.max(11, termPx() + delta)) * 2) / 2;
-                          props.onUpdateAppearance({ terminalFontSize: next });
-                        };
-                        return (
-                          <div style="display:inline-flex;align-items:center;gap:4px;">
-                            <button
-                              type="button"
-                              class="mini-btn"
-                              title="Decrease terminal font size"
-                              disabled={termPx() <= 11}
-                              onClick={() => stepTermPx(-0.5)}
-                            >
-                              −
-                            </button>
-                            <span style="min-width:42px;text-align:center;font-family:var(--mono);font-size:11.5px;color:var(--text);">
-                              {termPx()}px
-                            </span>
-                            <button
-                              type="button"
-                              class="mini-btn"
-                              title="Increase terminal font size"
-                              disabled={termPx() >= 18}
-                              onClick={() => stepTermPx(0.5)}
-                            >
-                              +
-                            </button>
-                            <Show when={props.appearance.terminalFontSize !== undefined}>
-                              <button
-                                type="button"
-                                class="mini-btn"
-                                onClick={() => props.onUpdateAppearance({ terminalFontSize: undefined })}
-                              >
-                                Reset
-                              </button>
-                            </Show>
-                          </div>
-                        );
-                      })()}
+                      <FontSizeStepper
+                        value={props.appearance.terminalFontSize ?? 13}
+                        min={11}
+                        max={18}
+                        label="terminal font size"
+                        hasCustom={props.appearance.terminalFontSize !== undefined}
+                        onChange={(next) => props.onUpdateAppearance({ terminalFontSize: next })}
+                        onReset={() => props.onUpdateAppearance({ terminalFontSize: undefined })}
+                      />
                     </SettingsOptRow>
                   </SettingsSectionCard>
                 </div>

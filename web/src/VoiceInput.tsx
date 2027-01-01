@@ -366,11 +366,6 @@ export function speakTextRich(text: string, opts?: SpeakTextRichOptions): void {
   speakChunkAt(mySession, 0);
 }
 
-/** Strips markdown/code fences and reads the entire reply smoothly via sentence chunking. */
-export function speakAssistantReply(raw: string): void {
-  speakTextRich(raw);
-}
-
 export function stopSpeakingReply(): void {
   ttsSessionId += 1;
   ttsChunks = [];
@@ -652,6 +647,7 @@ export function VoiceInputButton(props: VoiceInputButtonProps) {
   let chunks: Blob[] = [];
   let holdStartedAt = 0;
   let suppressNextClick = false;
+  let suppressClickTimer = 0;
   let removePttListeners: (() => void) | null = null;
 
   const refreshMics = async () => {
@@ -843,6 +839,13 @@ export function VoiceInputButton(props: VoiceInputButtonProps) {
     }
   };
 
+  const stopMediaStream = () => {
+    if (mediaStream) {
+      for (const tr of mediaStream.getTracks()) tr.stop();
+      mediaStream = null;
+    }
+  };
+
   const flushAndStop = (shouldCancel = false) => {
     captureGen += 1;
     cancelled = shouldCancel;
@@ -858,10 +861,7 @@ export function VoiceInputButton(props: VoiceInputButtonProps) {
         mediaRecorder.stop();
       } catch {}
     }
-    if (mediaStream) {
-      for (const tr of mediaStream.getTracks()) tr.stop();
-      mediaStream = null;
-    }
+    stopMediaStream();
     stopWaveform();
     const wasRec = recording();
     setRecording(false);
@@ -879,6 +879,10 @@ export function VoiceInputButton(props: VoiceInputButtonProps) {
     disposed = true;
     captureGen += 1;
     micTestGen += 1;
+    if (suppressClickTimer) {
+      window.clearTimeout(suppressClickTimer);
+      suppressClickTimer = 0;
+    }
     if (removePttListeners) {
       removePttListeners();
       removePttListeners = null;
@@ -1037,7 +1041,9 @@ export function VoiceInputButton(props: VoiceInputButtonProps) {
             return;
           }
           if (code === "network" || code === "language-not-supported" || code === "audio-capture") {
+            captureGen += 1;
             recognition = null;
+            stopMediaStream();
             setRecording(false);
             stopWaveform();
             void startMediaFallback(false);
@@ -1045,8 +1051,10 @@ export function VoiceInputButton(props: VoiceInputButtonProps) {
         };
         rec.onend = () => {
           if (recognition === rec) {
+            captureGen += 1;
             recognition = null;
             const pending = bufferedFinal().trim();
+            stopMediaStream();
             stopWaveform();
             setRecording(false);
             setInterimText("");
@@ -1234,6 +1242,10 @@ export function VoiceInputButton(props: VoiceInputButtonProps) {
               onPointerDown={(e) => {
                 if (e.button !== 0 || recording() || transcribing()) return;
                 holdStartedAt = Date.now();
+                if (suppressClickTimer) {
+                  window.clearTimeout(suppressClickTimer);
+                  suppressClickTimer = 0;
+                }
                 suppressNextClick = true;
                 if (removePttListeners) {
                   removePttListeners();
@@ -1249,14 +1261,20 @@ export function VoiceInputButton(props: VoiceInputButtonProps) {
                   if (heldMs >= 380 && recording()) {
                     flushAndStop(false);
                   }
-                  queueMicrotask(() => {
+                  if (suppressClickTimer) window.clearTimeout(suppressClickTimer);
+                  suppressClickTimer = window.setTimeout(() => {
+                    suppressClickTimer = 0;
                     suppressNextClick = false;
-                  });
+                  }, 0);
                 };
                 const onCancel = () => {
                   if (removePttListeners) {
                     removePttListeners();
                     removePttListeners = null;
+                  }
+                  if (suppressClickTimer) {
+                    window.clearTimeout(suppressClickTimer);
+                    suppressClickTimer = 0;
                   }
                   suppressNextClick = false;
                 };
@@ -1274,6 +1292,10 @@ export function VoiceInputButton(props: VoiceInputButtonProps) {
               onClick={() => {
                 if (suppressNextClick) {
                   suppressNextClick = false;
+                  if (suppressClickTimer) {
+                    window.clearTimeout(suppressClickTimer);
+                    suppressClickTimer = 0;
+                  }
                   return;
                 }
                 toggleVoice();

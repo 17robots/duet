@@ -63,7 +63,6 @@ export function ComputerUseScreen({ host, onDrivePrompt }: ComputerUseScreenProp
   const [tapMode, setTapMode] = useState<"zoom" | "click" | "double_click" | "right_click">("zoom");
   const [controlsOpen, setControlsOpen] = useState(false);
   const [typeInput, setTypeInput] = useState("");
-  const [launchAppInput, setLaunchAppInput] = useState("");
   const [actionBusy, setActionBusy] = useState(false);
   const actionBusyRef = useRef(false);
   const [stageBox, setStageBox] = useState({ w: 1, h: 1 });

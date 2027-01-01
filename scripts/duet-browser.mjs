@@ -1164,6 +1164,19 @@ async function readPageErrors(cdp) {
   }
 }
 
+async function collectAndSaveErrors(cdp, base = loadStoredErrors(), extra = []) {
+  const pageErrs = await readPageErrors(cdp);
+  const merged = appendErrors(base, [...extra, ...pageErrs]);
+  saveStoredErrors(merged);
+  return merged;
+}
+
+async function savePageScreenshot(cdp, outPath) {
+  const shot = await cdp.send("Page.captureScreenshot", { format: "png" });
+  fs.mkdirSync(path.dirname(outPath), { recursive: true });
+  fs.writeFileSync(outPath, Buffer.from(shot.data, "base64"));
+}
+
 async function cmdHtmlPreview(flags) {
   const htmlPath = flags["html-file"] || flags.file || "";
   const outPng = flags.out || "";
@@ -1331,18 +1344,14 @@ async function cmdOpen(flags) {
     await loaded;
     await new Promise((r) => setTimeout(r, 300));
     await enforceCurrentPageSafe(cdp);
-    const pageErrs = await readPageErrors(cdp);
-    const mergedErrs = appendErrors([], [...liveErrs, ...pageErrs]);
-    saveStoredErrors(mergedErrs);
+    const mergedErrs = await collectAndSaveErrors(cdp, [], liveErrs);
     const meta = await cdp.send("Runtime.evaluate", {
       expression: `({ url: location.href, title: document.title || "" })`,
       returnByValue: true,
     });
     let shotPath = flags.out || "";
     if (shotPath) {
-      const shot = await cdp.send("Page.captureScreenshot", { format: "png" });
-      fs.mkdirSync(path.dirname(shotPath), { recursive: true });
-      fs.writeFileSync(shotPath, Buffer.from(shot.data, "base64"));
+      await savePageScreenshot(cdp, shotPath);
     }
     return {
       ok: true,
@@ -1366,9 +1375,7 @@ async function cmdErrors() {
   try {
     await attachNavigationGuard(cdp);
     await enforceCurrentPageSafe(cdp);
-    const pageErrs = await readPageErrors(cdp);
-    const merged = appendErrors(stored, pageErrs);
-    saveStoredErrors(merged);
+    const merged = await collectAndSaveErrors(cdp, stored);
     const meta = await cdp.send("Runtime.evaluate", {
       expression: `({ url: location.href, title: document.title || "" })`,
       returnByValue: true,
@@ -1458,13 +1465,9 @@ async function cmdInspectAt(flags) {
     }
     let shotPath = flags.out || "";
     if (shotPath) {
-      const shot = await cdp.send("Page.captureScreenshot", { format: "png" });
-      fs.mkdirSync(path.dirname(shotPath), { recursive: true });
-      fs.writeFileSync(shotPath, Buffer.from(shot.data, "base64"));
+      await savePageScreenshot(cdp, shotPath);
     }
-    const pageErrs = await readPageErrors(cdp);
-    const mergedErrs = appendErrors(loadStoredErrors(), pageErrs);
-    saveStoredErrors(mergedErrs);
+    const mergedErrs = await collectAndSaveErrors(cdp);
     return {
       ok: true,
       url: info.url || "",
@@ -1570,9 +1573,7 @@ async function cmdAction(cmd, flags) {
     });
     let shotPath = flags.out || "";
     if (shotPath) {
-      const shot = await cdp.send("Page.captureScreenshot", { format: "png" });
-      fs.mkdirSync(path.dirname(shotPath), { recursive: true });
-      fs.writeFileSync(shotPath, Buffer.from(shot.data, "base64"));
+      await savePageScreenshot(cdp, shotPath);
     }
     return {
       ok: true,
@@ -1622,16 +1623,12 @@ async function cmdScreenshot(flags) {
   try {
     await attachNavigationGuard(cdp);
     await enforceCurrentPageSafe(cdp);
-    const shot = await cdp.send("Page.captureScreenshot", { format: "png" });
-    fs.mkdirSync(path.dirname(outPng), { recursive: true });
-    fs.writeFileSync(outPng, Buffer.from(shot.data, "base64"));
+    await savePageScreenshot(cdp, outPng);
     const meta = await cdp.send("Runtime.evaluate", {
       expression: `({ url: location.href, title: document.title || "" })`,
       returnByValue: true,
     });
-    const pageErrs = await readPageErrors(cdp);
-    const mergedErrs = appendErrors(loadStoredErrors(), pageErrs);
-    saveStoredErrors(mergedErrs);
+    const mergedErrs = await collectAndSaveErrors(cdp);
     return {
       ok: true,
       url: meta?.result?.value?.url || "",

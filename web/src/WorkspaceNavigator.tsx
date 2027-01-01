@@ -872,6 +872,36 @@ export function WorkspaceNavigator(props: WorkspaceNavigatorProps) {
     }
   };
 
+  const renderRunRenameInput = () => (
+    <input
+      type="text"
+      class="nav-run-rename-input"
+      value={renameRunDraft()}
+      onClick={(e) => e.stopPropagation()}
+      onPointerDown={(e) => e.stopPropagation()}
+      onInput={(e) => setRenameRunDraft(e.currentTarget.value)}
+      onKeyDown={(e) => {
+        e.stopPropagation();
+        if (e.key === "Enter") {
+          e.preventDefault();
+          commitRenameRun(e.currentTarget.value);
+        } else if (e.key === "Escape") {
+          e.preventDefault();
+          runRenameCancelled = true;
+          setRenamingRunId(null);
+        }
+      }}
+      onBlur={(e) => commitRenameRun(e.currentTarget.value)}
+      ref={(el) =>
+        requestAnimationFrame(() => {
+          if (!el.isConnected) return;
+          el.focus();
+          el.select();
+        })
+      }
+    />
+  );
+
   createEffect(
     () => props.onRegisterStartRenameWs,
     (register) => {
@@ -886,16 +916,13 @@ export function WorkspaceNavigator(props: WorkspaceNavigatorProps) {
     },
   );
 
-  const filterItemsForScope = (items: NavItem[], scope: NavScopeFilter): NavItem[] =>
-    filterItemsByScope(items, scope);
-
   const computeJumpItems = (map: Map<string, NavItem[]>): NavItem[] => {
     const scope = navScope();
     const collapsed = collapsedWs();
     const flat: NavItem[] = [];
     for (const ws of props.workspaces) {
       if (scope === "all" && collapsed.has(ws)) continue;
-      const items = filterItemsForScope(map.get(ws) ?? [], scope);
+      const items = filterItemsByScope(map.get(ws) ?? [], scope);
       for (const item of items) flat.push(item);
     }
     return flat;
@@ -1897,7 +1924,7 @@ export function WorkspaceNavigator(props: WorkspaceNavigatorProps) {
     const listed =
       scope === "all"
         ? props.workspaces
-        : props.workspaces.filter((ws) => filterItemsForScope(map.get(ws) ?? [], scope).length > 0);
+        : props.workspaces.filter((ws) => filterItemsByScope(map.get(ws) ?? [], scope).length > 0);
     const hasHomeFirst = listed[0] === HOME_WS;
     const digits = new Map<string, number | null>();
     listed.forEach((ws, i) => {
@@ -2470,33 +2497,7 @@ export function WorkspaceNavigator(props: WorkspaceNavigatorProps) {
                                     when={props.overview && Boolean(item().run) && renamingRunId() === item().run?.id}
                                     fallback={<span class="nav-ov-tile-title">{item().title}</span>}
                                   >
-                                    <input
-                                      type="text"
-                                      class="nav-run-rename-input"
-                                      value={renameRunDraft()}
-                                      onClick={(e) => e.stopPropagation()}
-                                      onPointerDown={(e) => e.stopPropagation()}
-                                      onInput={(e) => setRenameRunDraft(e.currentTarget.value)}
-                                      onKeyDown={(e) => {
-                                        e.stopPropagation();
-                                        if (e.key === "Enter") {
-                                          e.preventDefault();
-                                          commitRenameRun(e.currentTarget.value);
-                                        } else if (e.key === "Escape") {
-                                          e.preventDefault();
-                                          runRenameCancelled = true;
-                                          setRenamingRunId(null);
-                                        }
-                                      }}
-                                      onBlur={(e) => commitRenameRun(e.currentTarget.value)}
-                                      ref={(el) =>
-                                        requestAnimationFrame(() => {
-                                          if (!el.isConnected) return;
-                                          el.focus();
-                                          el.select();
-                                        })
-                                      }
-                                    />
+                                    {renderRunRenameInput()}
                                   </Show>
                                   <NavStatePill state={item().state} />
                                   <div class="nav-ov-tile-acts">
@@ -2851,33 +2852,7 @@ export function WorkspaceNavigator(props: WorkspaceNavigatorProps) {
                           }
                         >
                           <div class="nav-bucket-hit">
-                            <input
-                              type="text"
-                              class="nav-run-rename-input"
-                              value={renameRunDraft()}
-                              onClick={(e) => e.stopPropagation()}
-                              onPointerDown={(e) => e.stopPropagation()}
-                              onInput={(e) => setRenameRunDraft(e.currentTarget.value)}
-                              onKeyDown={(e) => {
-                                e.stopPropagation();
-                                if (e.key === "Enter") {
-                                  e.preventDefault();
-                                  commitRenameRun(e.currentTarget.value);
-                                } else if (e.key === "Escape") {
-                                  e.preventDefault();
-                                  runRenameCancelled = true;
-                                  setRenamingRunId(null);
-                                }
-                              }}
-                              onBlur={(e) => commitRenameRun(e.currentTarget.value)}
-                              ref={(el) =>
-                                requestAnimationFrame(() => {
-                                  if (!el.isConnected) return;
-                                  el.focus();
-                                  el.select();
-                                })
-                              }
-                            />
+                            {renderRunRenameInput()}
                           </div>
                         </Show>
                         <Show when={footerBucket() === "settled" && props.onDeleteRun}>
@@ -2951,7 +2926,7 @@ export function WorkspaceNavigator(props: WorkspaceNavigatorProps) {
                   const isHome = () => ws() === HOME_WS;
                   const isActiveWs = () => ws() === props.activeWorkspace;
                   const items = createMemo(() =>
-                    filterItemsForScope(itemsByWs().get(ws()) ?? [], navScope()),
+                    filterItemsByScope(itemsByWs().get(ws()) ?? [], navScope()),
                   );
                   const isCollapsed = () => navScope() === "all" && collapsedWs().has(ws());
                   const digit = () => sidebarDigitMap().get(ws()) ?? null;
@@ -3156,33 +3131,7 @@ export function WorkspaceNavigator(props: WorkspaceNavigatorProps) {
                                     when={!props.overview && Boolean(item().run) && renamingRunId() === item().run?.id}
                                     fallback={<span class="nav-item-title">{item().title}</span>}
                                   >
-                                    <input
-                                      type="text"
-                                      class="nav-run-rename-input"
-                                      value={renameRunDraft()}
-                                      onClick={(e) => e.stopPropagation()}
-                                      onPointerDown={(e) => e.stopPropagation()}
-                                      onInput={(e) => setRenameRunDraft(e.currentTarget.value)}
-                                      onKeyDown={(e) => {
-                                        e.stopPropagation();
-                                        if (e.key === "Enter") {
-                                          e.preventDefault();
-                                          commitRenameRun(e.currentTarget.value);
-                                        } else if (e.key === "Escape") {
-                                          e.preventDefault();
-                                          runRenameCancelled = true;
-                                          setRenamingRunId(null);
-                                        }
-                                      }}
-                                      onBlur={(e) => commitRenameRun(e.currentTarget.value)}
-                                      ref={(el) =>
-                                        requestAnimationFrame(() => {
-                                          if (!el.isConnected) return;
-                                          el.focus();
-                                          el.select();
-                                        })
-                                      }
-                                    />
+                                    {renderRunRenameInput()}
                                   </Show>
                                   <NavStatePill state={item().state} />
                                   <div class="nav-item-acts">

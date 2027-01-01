@@ -1304,11 +1304,6 @@ const styles = StyleSheet.create({
     fontSize: 11.5,
     fontWeight: "600",
   },
-  hdrIconTxt: {
-    fontSize: 18,
-    fontWeight: "600",
-    lineHeight: 20,
-  },
   filterBar: {
     paddingHorizontal: 12,
     paddingTop: 5,

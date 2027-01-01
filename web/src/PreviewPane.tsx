@@ -1,6 +1,6 @@
 import { For, Show, createEffect, createMemo, createSignal, onCleanup } from "solid-js";
 import { IconCheck, IconChevronDown } from "./icons";
-import { WIDTH_LABELS } from "./paneWidths";
+import { PaneHeaderActions } from "./PaneHeaderActions";
 import {
   api,
   fetchAuthorizedBlobUrl,
@@ -1060,72 +1060,22 @@ export function PreviewPane(props: PreviewPaneProps) {
             >
               ↻
             </button>
-            <button
-              type="button"
-              class={`icon-btn ${props.zenFocused ? "active" : ""}`}
-              title="Focus preview (Alt+F)"
-              aria-label={props.zenFocused ? "Unfocus preview" : "Focus preview"}
-              onClick={(e) => {
-                e.stopPropagation();
-                props.onToggleZenFocus();
-              }}
-            >
-              {props.zenFocused ? "⤡" : "⤢"}
-            </button>
-            <Show when={!props.zenFocused}>
-              <button
-                type="button"
-                class="icon-btn"
-                title="Cycle column width (Alt+R)"
-                aria-label="Cycle column width"
-                onClick={(e) => {
-                  e.stopPropagation();
-                  props.onCycleWidth();
-                }}
-              >
-                {WIDTH_LABELS[props.columnWidth]}
-              </button>
-              <Show when={props.isStacked}>
-                <button
-                  type="button"
-                  class="icon-btn"
-                  title="Expel pane (Alt+E)"
-                  aria-label="Expel pane"
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    props.onExpel();
-                  }}
-                >
-                  ↗
-                </button>
-              </Show>
-              <Show when={!props.isStacked && props.canConsumeRight}>
-                <button
-                  type="button"
-                  class="icon-btn"
-                  title="Stack right column (Alt+C)"
-                  aria-label="Stack right column"
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    props.onConsumeRight();
-                  }}
-                >
-                  ⇳
-                </button>
-              </Show>
-              <button
-                type="button"
-                class="icon-btn"
-                title="Close preview (Alt+W)"
-                aria-label="Close preview"
-                onClick={(e) => {
-                  e.stopPropagation();
-                  props.onClosePane();
-                }}
-              >
-                ×
-              </button>
-            </Show>
+            <PaneHeaderActions
+              zenFocused={props.zenFocused}
+              columnWidth={props.columnWidth}
+              isStacked={props.isStacked}
+              canConsumeRight={props.canConsumeRight}
+              focusTitle="Focus preview (Alt+F)"
+              focusAriaLabel="Focus preview"
+              unfocusAriaLabel="Unfocus preview"
+              closeTitle="Close preview (Alt+W)"
+              closeAriaLabel="Close preview"
+              onToggleZenFocus={props.onToggleZenFocus}
+              onCycleWidth={props.onCycleWidth}
+              onExpel={props.onExpel}
+              onConsumeRight={props.onConsumeRight}
+              onClose={props.onClosePane}
+            />
           </div>
         </Show>
       </header>

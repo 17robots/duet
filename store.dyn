@@ -685,7 +685,7 @@ fn is_numeric_ascii(s: str) bool {
 fn pid_is_other_duet_serve(pid_text: str, self_pid: str) bool in region {
   if pid_text.len == 0 || !is_numeric_ascii(pid_text) { return false }
   if self_pid.len > 0 && pid_text == self_pid { return false }
-  cmdline := read_text_capped(strings.format("/proc/{}/cmdline", pid_text), 512) catch ""
+  cmdline := fs.read_text_bounded(strings.format("/proc/{}/cmdline", pid_text), 512) catch ""
   if cmdline.len == 0 { return false }
   return strings.contains(cmdline, "duet") && strings.contains(cmdline, "serve")
 }
@@ -693,7 +693,7 @@ fn pid_is_other_duet_serve(pid_text: str, self_pid: str) bool in region {
 fn pid_file_has_live_duet_serve(pid_path: str, self_pid: str) bool {
   if pid_path.len == 0 { return false }
   region {
-    raw := strings.trim(read_text_capped(pid_path, 64) catch "")
+    raw := strings.trim(fs.read_text_bounded(pid_path, 64) catch "")
     return pid_is_other_duet_serve(raw, self_pid)
   }
 }
@@ -941,11 +941,6 @@ fn init_engine_with_fallback(
   }
   // Keep resolved DB path in config so Python helpers (usage dashboard, vault, PRs) always open the exact DB.
   cfg.database = db_path
-  init_pair_rate_limiter()
-  init_relay_globals()
-  init_import_globals()
-  init_secrets_globals()
-  init_discovery_globals()
   if db_path != ":memory:" {
     slash := strings.find_last_byte(db_path, '/') catch db_path.len
     if slash < db_path.len && slash > 0 {
@@ -953,8 +948,7 @@ fn init_engine_with_fallback(
     }
     ensure_private_db_files_before_open(db_path)
   }
-  backing: [512]u8
-  db := try sq_open_with_options(db_path, backing[..], .{ caller_serialized: true })
+  db := try sqlite.open_with_options(db_path, .{ caller_serialized: true })
   errdefer sqlite.close(db)
 
   schema_buf: [2048]u8
@@ -1638,14 +1632,6 @@ fn get_sync_version_cached(eng: *Engine) i64 {
   v := eng.sync_version
   sync.unlock(&eng.lock)
   return v
-}
-
-fn next_event_id(eng: *Engine) i64 {
-  sync.lock(&eng.lock)
-  eng.last_event_id += 1
-  id := eng.last_event_id
-  sync.unlock(&eng.lock)
-  return id
 }
 
 fn visible_event_head_locked(eng: *Engine) i64 {
@@ -4755,6 +4741,14 @@ fn bool_str(b: bool) str {
   return "false"
 }
 
+fn save_secret_setting_row(stmt: *sqlite.Statement, in_memory_db: bool, key: str, val: str, written: bool, now: i64) {
+  if in_memory_db {
+    sqlite.run(stmt, key, val, now) catch {}
+  } else if written {
+    sqlite.run(stmt, key, "", now) catch {}
+  }
+}
+
 fn save_app_settings(eng: *Engine, s: *const AppSettings) {
   tg_tok_ok := false
   dc_wh_ok := false
@@ -4820,54 +4814,22 @@ fn save_app_settings(eng: *Engine, s: *const AppSettings) {
   sqlite.run(&stmt, "system_prompt", s.system_prompt, now) catch {}
   sqlite.run(&stmt, "post_edit_hook", s.post_edit_hook, now) catch {}
   sqlite.run(&stmt, "auto_audit_conductor", bool_str(s.auto_audit_conductor), now) catch {}
-  if eng.in_memory_db {
-    sqlite.run(&stmt, "telegram_bot_token", s.telegram_bot_token, now) catch {}
-  } else if tg_tok_ok {
-    sqlite.run(&stmt, "telegram_bot_token", "", now) catch {}
-  }
+  save_secret_setting_row(&stmt, eng.in_memory_db, "telegram_bot_token", s.telegram_bot_token, tg_tok_ok, now)
   sqlite.run(&stmt, "telegram_chat_id", s.telegram_chat_id, now) catch {}
-  if eng.in_memory_db {
-    sqlite.run(&stmt, "discord_webhook_url", s.discord_webhook_url, now) catch {}
-  } else if dc_wh_ok {
-    sqlite.run(&stmt, "discord_webhook_url", "", now) catch {}
-  }
-  if eng.in_memory_db {
-    sqlite.run(&stmt, "github_token", s.github_token, now) catch {}
-  } else if gh_tok_ok {
-    sqlite.run(&stmt, "github_token", "", now) catch {}
-  }
+  save_secret_setting_row(&stmt, eng.in_memory_db, "discord_webhook_url", s.discord_webhook_url, dc_wh_ok, now)
+  save_secret_setting_row(&stmt, eng.in_memory_db, "github_token", s.github_token, gh_tok_ok, now)
   sqlite.run(&stmt, "github_repos", s.github_repos, now) catch {}
-  if eng.in_memory_db {
-    sqlite.run(&stmt, "linear_api_key", s.linear_api_key, now) catch {}
-  } else if lin_key_ok {
-    sqlite.run(&stmt, "linear_api_key", "", now) catch {}
-  }
+  save_secret_setting_row(&stmt, eng.in_memory_db, "linear_api_key", s.linear_api_key, lin_key_ok, now)
   sqlite.run(&stmt, "linear_team_key", s.linear_team_key, now) catch {}
   sqlite.run(&stmt, "gitlab_url", s.gitlab_url, now) catch {}
-  if eng.in_memory_db {
-    sqlite.run(&stmt, "gitlab_token", s.gitlab_token, now) catch {}
-  } else if gl_tok_ok {
-    sqlite.run(&stmt, "gitlab_token", "", now) catch {}
-  }
+  save_secret_setting_row(&stmt, eng.in_memory_db, "gitlab_token", s.gitlab_token, gl_tok_ok, now)
   sqlite.run(&stmt, "jira_url", s.jira_url, now) catch {}
   sqlite.run(&stmt, "jira_email", s.jira_email, now) catch {}
-  if eng.in_memory_db {
-    sqlite.run(&stmt, "jira_token", s.jira_token, now) catch {}
-  } else if jira_tok_ok {
-    sqlite.run(&stmt, "jira_token", "", now) catch {}
-  }
+  save_secret_setting_row(&stmt, eng.in_memory_db, "jira_token", s.jira_token, jira_tok_ok, now)
   sqlite.run(&stmt, "hidden_providers", s.hidden_providers, now) catch {}
-  if eng.in_memory_db {
-    sqlite.run(&stmt, "discord_bot_token", s.discord_bot_token, now) catch {}
-  } else if dc_bot_ok {
-    sqlite.run(&stmt, "discord_bot_token", "", now) catch {}
-  }
+  save_secret_setting_row(&stmt, eng.in_memory_db, "discord_bot_token", s.discord_bot_token, dc_bot_ok, now)
   sqlite.run(&stmt, "discord_channel_id", s.discord_channel_id, now) catch {}
-  if eng.in_memory_db {
-    sqlite.run(&stmt, "webhook_trigger_secret", s.webhook_trigger_secret, now) catch {}
-  } else if wh_sec_ok {
-    sqlite.run(&stmt, "webhook_trigger_secret", "", now) catch {}
-  }
+  save_secret_setting_row(&stmt, eng.in_memory_db, "webhook_trigger_secret", s.webhook_trigger_secret, wh_sec_ok, now)
   sqlite.run(&stmt, "webhook_trigger_label", wh_label, now) catch {}
   if perm_policy.len > 0 {
     sqlite.run(&stmt, "permission_policy", perm_policy, now) catch {}
@@ -5705,16 +5667,9 @@ fn get_analytics_db(eng: *Engine) AnalyticsResponse in region {
 
 
 // Preview.74 str <-> vendor/sqlite []const u8 boundary helpers
-fn sq_open_with_options(path: str, _buf: []u8, opts: sqlite.OpenOptions) sqlite.Database!io.IoErr {
-  _ = _buf
-  return try sqlite.open_with_options(path, opts)
-}
 fn sq_prepare(db: sqlite.Database, sql: str) sqlite.Prepared!io.IoErr { return try sqlite.prepare(db, sql) }
 fn sq_execute(db: sqlite.Database, sql: str, _buf: []u8) !io.IoErr {
   _ = _buf
   try sqlite.execute(db, sql)
 }
 fn sq_text(stmt: *const sqlite.Statement, idx: usize) str in region { return strings.from_bytes(sqlite.text(stmt, idx)) }
-fn read_text_capped(path: str, max_bytes: usize) str!io.IoErr in region {
-  return try fs.read_text_bounded(path, max_bytes)
-}

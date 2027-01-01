@@ -55,8 +55,6 @@ function getCachedDraftRepoConfig(dir: string, force = false): Promise<RepoDuetC
   return p;
 }
 
-export { buildDefaultDuetDcf };
-
 export interface DraftPaneProps {
   draft: DraftState;
   rid: string;

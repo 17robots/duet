@@ -1,10 +1,8 @@
 import { For, Show, createEffect, createMemo, createSignal, onCleanup } from "solid-js";
 import {
-  type ParsedDiffFile,
   parseNumberedDiffLines,
   parseUnifiedDiffFiles,
 } from "./diffParse";
-export { type ParsedDiffFile, parseUnifiedDiffFiles };
 
 const INITIAL_DIFF_LINE_CAP = 140;
 

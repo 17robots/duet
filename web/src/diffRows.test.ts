@@ -6,6 +6,7 @@ import {
   buildSplitRows,
   buildUnifiedRows,
   computeWordDiff,
+  extractSingleHunkPatch,
   getSplitRowWordSegs,
   getUnifiedRowWordSegs,
 } from "./diffRows";
@@ -202,5 +203,97 @@ describe("diffRows lazy word diff", () => {
     expect(hugeRaw.length).toBeGreaterThan(WORD_DIFF_MAX_LINES);
     expect(buildUnifiedRows(hugeRaw).every((r) => r.wordDiffPair === undefined)).toBe(true);
     expect(buildSplitRows(hugeRaw.join("\n")).every((r) => r.wordDiffPair === undefined)).toBe(true);
+  });
+});
+
+describe("extractSingleHunkPatch", () => {
+  test("does not mistake deleted `-- ` or added `++ ` lines for file headers", () => {
+    const raw = [
+      "diff --git a/query.sql b/query.sql",
+      "index 1111111..2222222 100644",
+      "--- a/query.sql",
+      "+++ b/query.sql",
+      "@@ -1,3 +1,3 @@",
+      " SELECT 1;",
+      "--- old sql comment",
+      "+++ added plus line",
+      " SELECT 2;",
+      "@@ -20,2 +20,2 @@",
+      " SELECT 3;",
+      "-SELECT 4;",
+      "+SELECT 5;",
+    ];
+
+    const hunk1 = extractSingleHunkPatch(raw, 4);
+    expect(hunk1).toBe(
+      [
+        "--- a/query.sql",
+        "+++ b/query.sql",
+        "@@ -1,3 +1,3 @@",
+        " SELECT 1;",
+        "--- old sql comment",
+        "+++ added plus line",
+        " SELECT 2;",
+        "",
+      ].join("\n"),
+    );
+
+    const hunk2 = extractSingleHunkPatch(raw, 9);
+    expect(hunk2).toBe(
+      [
+        "--- a/query.sql",
+        "+++ b/query.sql",
+        "@@ -20,2 +20,2 @@",
+        " SELECT 3;",
+        "-SELECT 4;",
+        "+SELECT 5;",
+        "",
+      ].join("\n"),
+    );
+  });
+
+  test("handles trailing -- / ++ lines immediately before next hunk and no-newline markers", () => {
+    const raw = [
+      "--- a/notes.md",
+      "+++ b/notes.md",
+      "@@ -1,2 +1,2 @@",
+      "--- old divider",
+      "+++ new divider",
+      " keep",
+      "@@ -10,1 +10,1 @@",
+      "-tail old",
+      "\\ No newline at end of file",
+      "+tail new",
+      "\\ No newline at end of file",
+      "--- a/other.md",
+      "+++ b/other.md",
+      "@@ -1 +1 @@",
+      "-a",
+      "+b",
+    ];
+
+    expect(extractSingleHunkPatch(raw, 6)).toBe(
+      [
+        "--- a/notes.md",
+        "+++ b/notes.md",
+        "@@ -10,1 +10,1 @@",
+        "-tail old",
+        "\\ No newline at end of file",
+        "+tail new",
+        "\\ No newline at end of file",
+        "",
+      ].join("\n"),
+    );
+
+    expect(extractSingleHunkPatch(raw, 13)).toBe(
+      [
+        "--- a/other.md",
+        "+++ b/other.md",
+        "@@ -1 +1 @@",
+        "-a",
+        "+b",
+        "",
+      ].join("\n"),
+    );
   });
 });

@@ -1815,6 +1815,16 @@ fn api_prs_review_action(response: *http.Response, request: *const http.Request,
   }
 }
 
+fn gpi_edit_flag(action: str, allow_reviewer: bool) str {
+  if action == "add_label" { return "--add-label" }
+  if action == "remove_label" { return "--remove-label" }
+  if action == "add_assignee" { return "--add-assignee" }
+  if action == "remove_assignee" { return "--remove-assignee" }
+  if allow_reviewer && action == "add_reviewer" { return "--add-reviewer" }
+  if allow_reviewer && action == "remove_reviewer" { return "--remove-reviewer" }
+  return ""
+}
+
 fn api_prs_mutate(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
   region outer {
     raw_num := try http.param(request, "number")
@@ -1886,33 +1896,8 @@ fn api_prs_mutate(response: *http.Response, request: *const http.Request, app: *
       c := gpi_run_gh(dir, a[..], 128 * KiB, 30)
       rc = c.exit.code
       out = gpi_combine_out_err(c.output, c.errors)
-    } else if req.action == "add_label" {
-      a: [5]str = ["pr", "edit", num, "--add-label", req.value]
-      c := gpi_run_gh(dir, a[..], 128 * KiB, 30)
-      rc = c.exit.code
-      out = gpi_combine_out_err(c.output, c.errors)
-    } else if req.action == "remove_label" {
-      a: [5]str = ["pr", "edit", num, "--remove-label", req.value]
-      c := gpi_run_gh(dir, a[..], 128 * KiB, 30)
-      rc = c.exit.code
-      out = gpi_combine_out_err(c.output, c.errors)
-    } else if req.action == "add_reviewer" {
-      a: [5]str = ["pr", "edit", num, "--add-reviewer", req.value]
-      c := gpi_run_gh(dir, a[..], 128 * KiB, 30)
-      rc = c.exit.code
-      out = gpi_combine_out_err(c.output, c.errors)
-    } else if req.action == "remove_reviewer" {
-      a: [5]str = ["pr", "edit", num, "--remove-reviewer", req.value]
-      c := gpi_run_gh(dir, a[..], 128 * KiB, 30)
-      rc = c.exit.code
-      out = gpi_combine_out_err(c.output, c.errors)
-    } else if req.action == "add_assignee" {
-      a: [5]str = ["pr", "edit", num, "--add-assignee", req.value]
-      c := gpi_run_gh(dir, a[..], 128 * KiB, 30)
-      rc = c.exit.code
-      out = gpi_combine_out_err(c.output, c.errors)
-    } else if req.action == "remove_assignee" {
-      a: [5]str = ["pr", "edit", num, "--remove-assignee", req.value]
+    } else if gpi_edit_flag(req.action, true).len > 0 {
+      a: [5]str = ["pr", "edit", num, gpi_edit_flag(req.action, true), req.value]
       c := gpi_run_gh(dir, a[..], 128 * KiB, 30)
       rc = c.exit.code
       out = gpi_combine_out_err(c.output, c.errors)
@@ -2536,23 +2521,8 @@ fn api_issues_mutate(response: *http.Response, request: *const http.Request, app
       c := gpi_run_gh(dir, a[..], 128 * KiB, 20)
       rc = c.exit.code
       out = gpi_combine_out_err(c.output, c.errors)
-    } else if req.action == "add_label" {
-      a: [5]str = ["issue", "edit", clean_num, "--add-label", req.value]
-      c := gpi_run_gh(dir, a[..], 128 * KiB, 20)
-      rc = c.exit.code
-      out = gpi_combine_out_err(c.output, c.errors)
-    } else if req.action == "remove_label" {
-      a: [5]str = ["issue", "edit", clean_num, "--remove-label", req.value]
-      c := gpi_run_gh(dir, a[..], 128 * KiB, 20)
-      rc = c.exit.code
-      out = gpi_combine_out_err(c.output, c.errors)
-    } else if req.action == "add_assignee" {
-      a: [5]str = ["issue", "edit", clean_num, "--add-assignee", req.value]
-      c := gpi_run_gh(dir, a[..], 128 * KiB, 20)
-      rc = c.exit.code
-      out = gpi_combine_out_err(c.output, c.errors)
-    } else if req.action == "remove_assignee" {
-      a: [5]str = ["issue", "edit", clean_num, "--remove-assignee", req.value]
+    } else if gpi_edit_flag(req.action, false).len > 0 {
+      a: [5]str = ["issue", "edit", clean_num, gpi_edit_flag(req.action, false), req.value]
       c := gpi_run_gh(dir, a[..], 128 * KiB, 20)
       rc = c.exit.code
       out = gpi_combine_out_err(c.output, c.errors)
@@ -3019,7 +2989,7 @@ fn api_files_ops(response: *http.Response, request: *const http.Request, app: *S
           err_msg = "failed to unlink symlink"
         }
       } else if has_lmeta && fs.is_directory(lmeta) {
-        remove_dir_recursive(full1, 0)
+        fs.remove_tree_in(full1) catch {}
       } else if has_lmeta || fs.exists(full1) {
         fs.remove(full1) catch {
           ok = false

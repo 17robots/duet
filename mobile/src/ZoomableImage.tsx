@@ -1,5 +1,5 @@
 import * as Haptics from "expo-haptics";
-import React, { memo, useCallback, useRef, useState } from "react";
+import React, { memo, useCallback, useRef } from "react";
 import {
   Animated,
   Image,
@@ -55,7 +55,6 @@ export const ZoomableImage = memo(function ZoomableImage({
   const wasPinchingRef = useRef(false);
   const lastTapAtRef = useRef(0);
   const didMoveRef = useRef(false);
-  const [zoomed, setZoomed] = useState(false);
 
   const onSwipeDismissRef = useRef(onSwipeDismiss);
   onSwipeDismissRef.current = onSwipeDismiss;
@@ -82,7 +81,6 @@ export const ZoomableImage = memo(function ZoomableImage({
       scaleRef.current = nextScale;
       txRef.current = nextX;
       tyRef.current = nextY;
-      setZoomed(nextScale > 1.05);
       onScaleChangeRef.current?.(nextScale);
       Animated.parallel([
         Animated.spring(scaleAnim, {
@@ -229,8 +227,6 @@ export const ZoomableImage = memo(function ZoomableImage({
       },
     }),
   ).current;
-
-  void zoomed;
 
   return (
     <View style={[styles.wrap, { height: boxH }]} {...pan.panHandlers}>

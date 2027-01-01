@@ -2,7 +2,6 @@ import { type ContextTag, buildTaggedPrompt } from "./taggedPrompt";
 
 export const QUEUED_STORAGE_KEY = "duet.queuedByRun.v1";
 export const MAX_PERSISTED_TAG_CHARS = 24_000;
-export const PROMPT_TAG_CLIP_BYTES = 12_000;
 
 export interface QueuedAttachment {
   name: string;

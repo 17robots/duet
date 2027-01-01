@@ -1,6 +1,6 @@
 import { For, Show, createEffect, createMemo, createProjection, createSignal, onCleanup } from "solid-js";
 import { api, downloadAuthorizedAsset } from "./api";
-import { WIDTH_LABELS } from "./paneWidths";
+import { PaneHeaderActions } from "./PaneHeaderActions";
 import { ContextMenu, type ContextMenuItem, type ContextMenuState } from "./ContextMenu";
 import {
   RichFilePreview,
@@ -192,7 +192,6 @@ export interface FilesPaneProps {
   onExpel: () => void;
   onSpawnChatWithPrompt: (prompt: string) => void;
   onClosePane: () => void;
-  onOpenInPreview?: (url: string) => void;
   onAddToChat?: (mention: string) => void;
 }
 
@@ -1320,72 +1319,22 @@ export function FilesPane(props: FilesPaneProps) {
                 ↗ Ed
               </button>
             </Show>
-            <button
-              type="button"
-              class={`icon-btn ${props.zenFocused ? "active" : ""}`}
-              title="Focus files (Alt+F)"
-              aria-label={props.zenFocused ? "Unfocus files pane" : "Focus files pane"}
-              onClick={(e) => {
-                e.stopPropagation();
-                props.onToggleZenFocus();
-              }}
-            >
-              {props.zenFocused ? "⤡" : "⤢"}
-            </button>
-            <Show when={!props.zenFocused}>
-              <button
-                type="button"
-                class="icon-btn"
-                title="Cycle column width (Alt+R)"
-                aria-label="Cycle column width"
-                onClick={(e) => {
-                  e.stopPropagation();
-                  props.onCycleWidth();
-                }}
-              >
-                {WIDTH_LABELS[props.columnWidth]}
-              </button>
-              <Show when={props.isStacked}>
-                <button
-                  type="button"
-                  class="icon-btn"
-                  title="Expel pane (Alt+E)"
-                  aria-label="Expel pane"
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    props.onExpel();
-                  }}
-                >
-                  ↗
-                </button>
-              </Show>
-              <Show when={!props.isStacked && props.canConsumeRight}>
-                <button
-                  type="button"
-                  class="icon-btn"
-                  title="Stack right column (Alt+C)"
-                  aria-label="Stack right column"
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    props.onConsumeRight();
-                  }}
-                >
-                  ⇳
-                </button>
-              </Show>
-              <button
-                type="button"
-                class="icon-btn"
-                title="Close files (Alt+W)"
-                aria-label="Close files pane"
-                onClick={(e) => {
-                  e.stopPropagation();
-                  requestClosePane();
-                }}
-              >
-                ×
-              </button>
-            </Show>
+            <PaneHeaderActions
+              zenFocused={props.zenFocused}
+              columnWidth={props.columnWidth}
+              isStacked={props.isStacked}
+              canConsumeRight={props.canConsumeRight}
+              focusTitle="Focus files (Alt+F)"
+              focusAriaLabel="Focus files pane"
+              unfocusAriaLabel="Unfocus files pane"
+              closeTitle="Close files (Alt+W)"
+              closeAriaLabel="Close files pane"
+              onToggleZenFocus={props.onToggleZenFocus}
+              onCycleWidth={props.onCycleWidth}
+              onExpel={props.onExpel}
+              onConsumeRight={props.onConsumeRight}
+              onClose={requestClosePane}
+            />
           </div>
         </Show>
       </header>
@@ -1771,7 +1720,6 @@ export function FilesPane(props: FilesPaneProps) {
                       path={selectedPath()}
                       content={fileData() && !fileData()!.binary ? activeContent() : undefined}
                       size={fileData()?.size ?? selectedEntrySize()}
-                      onOpenInPreview={props.onOpenInPreview}
                       onOpenFile={(p, ln) => {
                         void revealPathInTree(p);
                         void openFile(p, ln ?? 0);
@@ -1795,7 +1743,6 @@ export function FilesPane(props: FilesPaneProps) {
                             dir={props.dir}
                             path={fd().path}
                             size={fd().size}
-                            onOpenInPreview={props.onOpenInPreview}
                           />
                         }
                       >

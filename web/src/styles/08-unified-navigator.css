@@ -437,29 +437,6 @@
   color: var(--text-muted);
 }
 
-.nav-triage-clear {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  height: 28px;
-  padding: 0 9px;
-  border-radius: 7px;
-  background: transparent;
-  border: 1px solid var(--border);
-  color: var(--text-muted);
-  font-size: 11.5px;
-}
-
-.nav-clear-ico {
-  color: var(--ok, #34d399);
-  flex-shrink: 0;
-}
-
-.nav-triage-working {
-  color: var(--text-dim);
-  font-size: 11px;
-}
-
 .nav-triage-btn {
   display: flex;
   align-items: center;

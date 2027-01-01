@@ -23,7 +23,85 @@ env:
   DCF_VERSION: 0.18.17
 
 jobs:
-  linux:
+  changes:
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      native: ${{ steps.filter.outputs.native }}
+    steps:
+      - uses: dorny/paths-filter@v3
+        id: filter
+        if: github.event_name == 'pull_request'
+        with:
+          filters: |
+            native:
+              - '**.dyn'
+              - 'deps/**'
+              - 'duet.dcf'
+              - 'schemas/**'
+              - 'workflows/**'
+              - 'VERSION'
+              - '.github/workflows/test.yml'
+
+  dyn:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libsqlite3-dev libssl-dev
+
+      - name: Cache Dyn and DCF
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cache/dyn-dcf/dyn
+            ~/.cache/dyn-dcf/dcf
+          key: dyn-dcf-${{ runner.os }}-${{ runner.arch }}-${{ env.DYN_VERSION }}-${{ env.DCF_VERSION }}
+
+      - name: Install Dyn and DCF
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if [ ! -x "$HOME/.cache/dyn-dcf/dyn/bin/dyn" ] || [ ! -x "$HOME/.cache/dyn-dcf/dcf/bin/dcf" ]; then
+            mkdir -p "$HOME/.cache/dyn-dcf/dyn" "$HOME/.cache/dyn-dcf/dcf"
+            gh release download "v$DYN_VERSION" -R 17robots/dyn \
+              -p "dyn-$DYN_VERSION-linux-x86_64-glibc2.39.tar.gz" -D "$RUNNER_TEMP"
+            tar -xzf "$RUNNER_TEMP/dyn-$DYN_VERSION-linux-x86_64-glibc2.39.tar.gz" \
+              -C "$HOME/.cache/dyn-dcf/dyn" --strip-components 1
+
+            gh release download "v$DCF_VERSION" -R 17robots/dcf \
+              -p "dcf-$DCF_VERSION-linux-x86_64.tar.gz" -D "$RUNNER_TEMP"
+            tar -xzf "$RUNNER_TEMP/dcf-$DCF_VERSION-linux-x86_64.tar.gz" \
+              -C "$HOME/.cache/dyn-dcf/dcf" --strip-components 1
+          fi
+          echo "$HOME/.cache/dyn-dcf/dyn/bin" >> "$GITHUB_PATH"
+          echo "$HOME/.cache/dyn-dcf/dcf/bin" >> "$GITHUB_PATH"
+
+      - name: Validate DCF schemas
+        run: |
+          dcf check duet.dcf --schema schemas/providers.schema.dcf
+          for f in workflows/*.dcf; do
+            dcf check "$f" --schema schemas/workflow.schema.dcf
+          done
+
+      - name: Check, test, and build Dyn backend
+        run: |
+          dyn check .
+          dyn vet .
+          dyn check . --target aarch64-macos
+          dyn check . --target aarch64-linux
+          dyn test .
+          mkdir -p build
+          dyn build . --release --output build/duet
+          ./build/duet version
+          ./build/duet providers
+
+  desktop:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v6
@@ -33,48 +111,47 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends libsqlite3-dev libssl-dev libgtk-3-dev libwebkit2gtk-4.1-dev
 
-      - uses: oven-sh/setup-bun@v2
+      - name: Cache Dyn
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/dyn
+          key: dyn-${{ runner.os }}-${{ runner.arch }}-${{ env.DYN_VERSION }}
 
-      - name: Install Dyn and DCF
+      - name: Install Dyn
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release download "v$DYN_VERSION" -R 17robots/dyn \
-            -p "dyn-$DYN_VERSION-linux-x86_64-glibc2.39.tar.gz" -D "$RUNNER_TEMP"
-          mkdir -p "$RUNNER_TEMP/dyn" "$RUNNER_TEMP/dcf"
-          tar -xzf "$RUNNER_TEMP/dyn-$DYN_VERSION-linux-x86_64-glibc2.39.tar.gz" \
-            -C "$RUNNER_TEMP/dyn" --strip-components 1
-          echo "$RUNNER_TEMP/dyn/bin" >> "$GITHUB_PATH"
+          if [ ! -x "$HOME/.cache/dyn/bin/dyn" ]; then
+            mkdir -p "$HOME/.cache/dyn"
+            gh release download "v$DYN_VERSION" -R 17robots/dyn \
+              -p "dyn-$DYN_VERSION-linux-x86_64-glibc2.39.tar.gz" -D "$RUNNER_TEMP"
+            tar -xzf "$RUNNER_TEMP/dyn-$DYN_VERSION-linux-x86_64-glibc2.39.tar.gz" \
+              -C "$HOME/.cache/dyn" --strip-components 1
+          fi
+          echo "$HOME/.cache/dyn/bin" >> "$GITHUB_PATH"
 
-          gh release download "v$DCF_VERSION" -R 17robots/dcf \
-            -p "dcf-$DCF_VERSION-linux-x86_64.tar.gz" -D "$RUNNER_TEMP"
-          tar -xzf "$RUNNER_TEMP/dcf-$DCF_VERSION-linux-x86_64.tar.gz" \
-            -C "$RUNNER_TEMP/dcf" --strip-components 1
-          echo "$RUNNER_TEMP/dcf/bin" >> "$GITHUB_PATH"
-
-      - name: Validate DCF schemas
+      - name: Check, vet, and build Dyn desktop
         run: |
-          dcf check duet.dcf --schema schemas/providers.schema.dcf
-          for f in workflows/*.dcf; do
-            dcf check "$f" --schema schemas/workflow.schema.dcf
-          done
-
-      - name: Check, test, and build Dyn backend & desktop
-        run: |
-          dyn check .
-          dyn vet .
-          dyn check . --target aarch64-macos
-          dyn check . --target aarch64-linux
           dyn check desktop
           dyn vet desktop
-          dyn test .
           mkdir -p build
-          dyn build . --release --output build/duet
           dyn build desktop --release --output build/duet-desktop
-          ./build/duet version
-          ./build/duet providers
 
-      - name: Typecheck, test & build Core + Web UI + Mobile
+  web:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v6
+      - uses: oven-sh/setup-bun@v2
+
+      - name: Cache Bun dependencies
+        uses: actions/cache@v4
+        with:
+          path: ~/.bun/install/cache
+          key: bun-${{ runner.os }}-web-${{ hashFiles('web/bun.lock') }}
+          restore-keys: |
+            bun-${{ runner.os }}-web-
+
+      - name: Typecheck, test & build Core + Web UI
         run: |
           bun test packages/core/src
           cd web
@@ -83,13 +160,36 @@ jobs:
           bun test
           node ../scripts/check-web-tdz.mjs
           bun run build
-          cd ../mobile
+
+  mobile:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v6
+      - uses: oven-sh/setup-bun@v2
+
+      - name: Cache Bun dependencies
+        uses: actions/cache@v4
+        with:
+          path: ~/.bun/install/cache
+          key: bun-${{ runner.os }}-mobile-${{ hashFiles('mobile/bun.lock') }}
+          restore-keys: |
+            bun-${{ runner.os }}-mobile-
+
+      - name: Typecheck & test Mobile
+        run: |
+          cd mobile
           bun install --frozen-lockfile
           bun run typecheck
           bun test
 
   macos:
+    needs: changes
+    if: github.event_name == 'push' || needs.changes.outputs.native == 'true'
     runs-on: macos-15
+    timeout-minutes: 15
+    env:
+      HOMEBREW_NO_AUTO_UPDATE: "1"
+      HOMEBREW_NO_INSTALL_CLEANUP: "1"
     steps:
       - uses: actions/checkout@v6
 
@@ -103,22 +203,32 @@ jobs:
             echo "DYLD_LIBRARY_PATH=${SQLITE_LIB}:${DYLD_LIBRARY_PATH:-}"
           } >> "$GITHUB_ENV"
 
+      - name: Cache Dyn and DCF
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cache/dyn-dcf/dyn
+            ~/.cache/dyn-dcf/dcf
+          key: dyn-dcf-${{ runner.os }}-${{ runner.arch }}-${{ env.DYN_VERSION }}-${{ env.DCF_VERSION }}
+
       - name: Install Dyn and DCF
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release download "v$DYN_VERSION" -R 17robots/dyn \
-            -p "dyn-$DYN_VERSION-macos-aarch64.tar.gz" -D "$RUNNER_TEMP"
-          mkdir -p "$RUNNER_TEMP/dyn" "$RUNNER_TEMP/dcf"
-          tar -xzf "$RUNNER_TEMP/dyn-$DYN_VERSION-macos-aarch64.tar.gz" \
-            -C "$RUNNER_TEMP/dyn" --strip-components 1
-          echo "$RUNNER_TEMP/dyn/bin" >> "$GITHUB_PATH"
+          if [ ! -x "$HOME/.cache/dyn-dcf/dyn/bin/dyn" ] || [ ! -x "$HOME/.cache/dyn-dcf/dcf/bin/dcf" ]; then
+            mkdir -p "$HOME/.cache/dyn-dcf/dyn" "$HOME/.cache/dyn-dcf/dcf"
+            gh release download "v$DYN_VERSION" -R 17robots/dyn \
+              -p "dyn-$DYN_VERSION-macos-aarch64.tar.gz" -D "$RUNNER_TEMP"
+            tar -xzf "$RUNNER_TEMP/dyn-$DYN_VERSION-macos-aarch64.tar.gz" \
+              -C "$HOME/.cache/dyn-dcf/dyn" --strip-components 1
 
-          gh release download "v$DCF_VERSION" -R 17robots/dcf \
-            -p "dcf-$DCF_VERSION-macos-aarch64.tar.gz" -D "$RUNNER_TEMP"
-          tar -xzf "$RUNNER_TEMP/dcf-$DCF_VERSION-macos-aarch64.tar.gz" \
-            -C "$RUNNER_TEMP/dcf" --strip-components 1
-          echo "$RUNNER_TEMP/dcf/bin" >> "$GITHUB_PATH"
+            gh release download "v$DCF_VERSION" -R 17robots/dcf \
+              -p "dcf-$DCF_VERSION-macos-aarch64.tar.gz" -D "$RUNNER_TEMP"
+            tar -xzf "$RUNNER_TEMP/dcf-$DCF_VERSION-macos-aarch64.tar.gz" \
+              -C "$HOME/.cache/dyn-dcf/dcf" --strip-components 1
+          fi
+          echo "$HOME/.cache/dyn-dcf/dyn/bin" >> "$GITHUB_PATH"
+          echo "$HOME/.cache/dyn-dcf/dcf/bin" >> "$GITHUB_PATH"
 
       - name: Check, test, and build duet
         run: |

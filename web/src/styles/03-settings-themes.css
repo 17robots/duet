@@ -702,7 +702,7 @@
   border-radius: 50%;
   background: var(--accent);
   flex-shrink: 0;
-  animation: pulseDot 1.3s ease-in-out infinite;
+  animation: pulse 1.3s ease-in-out infinite;
 }
 
 .subagent-live-prefix,
@@ -2195,26 +2195,6 @@ button.conn-badge.clickable:hover {
   }
 }
 
-@keyframes t3MsgSlideIn {
-  from {
-    opacity: 0;
-    transform: translate3d(0, 12px, 0);
-  }
-  to {
-    opacity: 1;
-    transform: translate3d(0, 0, 0);
-  }
-}
-
-@keyframes t3TextSweep {
-  0% {
-    background-position: 100% 0;
-  }
-  100% {
-    background-position: -50% 0;
-  }
-}
-
 @keyframes thinkShimmer {
   0%,
   100% {
@@ -2326,8 +2306,6 @@ button.conn-badge.clickable:hover {
 :is([data-motion="reduced"], .doc-hidden, .ws-strip-warm) .shimmer-text,
 :is([data-motion="reduced"], .doc-hidden, .ws-strip-warm) .shimmer-text-soft {
   animation: none !important;
-  background-image: none !important;
-  -webkit-text-fill-color: currentColor !important;
   color: var(--muted, var(--text-muted)) !important;
 }
 
@@ -2341,8 +2319,6 @@ button.conn-badge.clickable:hover {
   .shimmer-text,
   .shimmer-text-soft {
     animation: none !important;
-    background-image: none !important;
-    -webkit-text-fill-color: currentColor !important;
     color: var(--muted, var(--text-muted)) !important;
   }
 }
@@ -4491,7 +4467,6 @@ kbd {
 
 [data-theme="paper"] .wf-mode-seg,
 [data-theme="paper"] .wf-kind-seg,
-[data-theme="paper"] .analytics-kpi,
 [data-theme="paper"] .wf-dag-node,
 [data-theme="paper"] .knowledge-tab,
 [data-theme="paper"] .wf-pill,

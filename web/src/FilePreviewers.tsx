@@ -121,7 +121,6 @@ export interface RichFilePreviewProps {
   path: string;
   content?: string;
   size?: number;
-  onOpenInPreview?: (url: string) => void;
   onOpenFile?: (path: string, line?: number) => void;
 }
 
@@ -1228,6 +1227,52 @@ function SpreadsheetPreview(props: { dir: string; path: string }) {
   );
 }
 
+function useFileInspectEffect<T extends { ok: boolean; error?: string }>(
+  source: () => { dir: string; path: string },
+  opts: {
+    setLoading: (v: boolean) => void;
+    setErr: (v: string) => void;
+    fallbackErr: string;
+    onStart?: () => void;
+    onResult: (res: T) => void;
+    onClear: () => void;
+  },
+) {
+  let seqCounter = 0;
+  onCleanup(() => {
+    seqCounter += 1;
+  });
+  createEffect(source, ({ dir, path }) => {
+    const seq = ++seqCounter;
+    let cancelled = false;
+    opts.onStart?.();
+    opts.setLoading(true);
+    opts.setErr("");
+    void api
+      .filesInspect({ dir, path })
+      .then((res: T) => {
+        if (cancelled || seq !== seqCounter) return;
+        if (!res.ok) {
+          opts.setErr(res.error || opts.fallbackErr);
+          opts.onClear();
+        } else {
+          opts.onResult(res);
+        }
+      })
+      .catch((e) => {
+        if (cancelled || seq !== seqCounter) return;
+        opts.setErr(e instanceof Error ? e.message : opts.fallbackErr);
+      })
+      .finally(() => {
+        if (!cancelled && seq === seqCounter) opts.setLoading(false);
+      });
+    return () => {
+      cancelled = true;
+      if (seq === seqCounter) seqCounter += 1;
+    };
+  });
+}
+
 function OfficePreview(props: { dir: string; path: string; kind: "office" | "slides" }) {
   const [loading, setLoading] = createSignal(false);
   const [err, setErr] = createSignal("");
@@ -1235,43 +1280,21 @@ function OfficePreview(props: { dir: string; path: string; kind: "office" | "sli
   const [slides, setSlides] = createSignal<{ slide: number; text: string }[]>([]);
   const [slideIdx, setSlideIdx] = createSignal(0);
 
-  let officeSeq = 0;
-  onCleanup(() => {
-    officeSeq += 1;
-  });
-
-  createEffect(
+  useFileInspectEffect<DocumentInspectData & SlidesInspectData>(
     () => ({ dir: props.dir, path: props.path }),
-    ({ dir, path }) => {
-      const seq = ++officeSeq;
-      let cancelled = false;
-      setLoading(true);
-      setErr("");
-      setSlideIdx(0);
-      void api
-        .filesInspect({ dir, path })
-        .then((res: DocumentInspectData & SlidesInspectData) => {
-          if (cancelled || seq !== officeSeq) return;
-          if (!res.ok) {
-            setErr(res.error || "Failed to inspect document");
-            setParagraphs([]);
-            setSlides([]);
-          } else {
-            setParagraphs(res.paragraphs ?? []);
-            setSlides(res.slides ?? []);
-          }
-        })
-        .catch((e) => {
-          if (cancelled || seq !== officeSeq) return;
-          setErr(e instanceof Error ? e.message : "Failed to inspect document");
-        })
-        .finally(() => {
-          if (!cancelled && seq === officeSeq) setLoading(false);
-        });
-      return () => {
-        cancelled = true;
-        if (seq === officeSeq) officeSeq += 1;
-      };
+    {
+      setLoading,
+      setErr,
+      fallbackErr: "Failed to inspect document",
+      onStart: () => setSlideIdx(0),
+      onResult: (res) => {
+        setParagraphs(res.paragraphs ?? []);
+        setSlides(res.slides ?? []);
+      },
+      onClear: () => {
+        setParagraphs([]);
+        setSlides([]);
+      },
     },
   );
 
@@ -1373,40 +1396,14 @@ function NotebookPreview(props: { dir: string; path: string }) {
   const [err, setErr] = createSignal("");
   const [cells, setCells] = createSignal<NotebookCell[]>([]);
 
-  let notebookSeq = 0;
-  onCleanup(() => {
-    notebookSeq += 1;
-  });
-
-  createEffect(
+  useFileInspectEffect<NotebookInspectData>(
     () => ({ dir: props.dir, path: props.path }),
-    ({ dir, path }) => {
-      const seq = ++notebookSeq;
-      let cancelled = false;
-      setLoading(true);
-      setErr("");
-      void api
-        .filesInspect({ dir, path })
-        .then((res: NotebookInspectData) => {
-          if (cancelled || seq !== notebookSeq) return;
-          if (!res.ok) {
-            setErr(res.error || "Failed to parse notebook");
-            setCells([]);
-          } else {
-            setCells(res.cells ?? []);
-          }
-        })
-        .catch((e) => {
-          if (cancelled || seq !== notebookSeq) return;
-          setErr(e instanceof Error ? e.message : "Failed to parse notebook");
-        })
-        .finally(() => {
-          if (!cancelled && seq === notebookSeq) setLoading(false);
-        });
-      return () => {
-        cancelled = true;
-        if (seq === notebookSeq) notebookSeq += 1;
-      };
+    {
+      setLoading,
+      setErr,
+      fallbackErr: "Failed to parse notebook",
+      onResult: (res) => setCells(res.cells ?? []),
+      onClear: () => setCells([]),
     },
   );
 
@@ -1488,43 +1485,22 @@ function EpubPreview(props: { dir: string; path: string }) {
     setSpeaking(false);
   };
 
-  let epubSeq = 0;
   onCleanup(() => {
-    epubSeq += 1;
     stopSpeech();
   });
 
-  createEffect(
+  useFileInspectEffect<EpubInspectData>(
     () => ({ dir: props.dir, path: props.path }),
-    ({ dir, path }) => {
-      const seq = ++epubSeq;
-      let cancelled = false;
-      stopSpeech();
-      setLoading(true);
-      setErr("");
-      setChapterIdx(0);
-      void api
-        .filesInspect({ dir, path })
-        .then((res: EpubInspectData) => {
-          if (cancelled || seq !== epubSeq) return;
-          if (!res.ok) {
-            setErr(res.error || "Failed to read EPUB");
-            setChapters([]);
-          } else {
-            setChapters(res.chapters ?? []);
-          }
-        })
-        .catch((e) => {
-          if (cancelled || seq !== epubSeq) return;
-          setErr(e instanceof Error ? e.message : "Failed to read EPUB");
-        })
-        .finally(() => {
-          if (!cancelled && seq === epubSeq) setLoading(false);
-        });
-      return () => {
-        cancelled = true;
-        if (seq === epubSeq) epubSeq += 1;
-      };
+    {
+      setLoading,
+      setErr,
+      fallbackErr: "Failed to read EPUB",
+      onStart: () => {
+        stopSpeech();
+        setChapterIdx(0);
+      },
+      onResult: (res) => setChapters(res.chapters ?? []),
+      onClear: () => setChapters([]),
     },
   );
 
@@ -1646,7 +1622,6 @@ function MarkdownMermaidHtmlPreview(props: {
   path: string;
   kind: "markdown" | "mermaid" | "html";
   content?: string;
-  onOpenInPreview?: (url: string) => void;
   onOpenFile?: (path: string, line?: number) => void;
 }) {
   const [fetchedText, setFetchedText] = createSignal("");
@@ -2181,7 +2156,6 @@ export function RichFilePreview(props: RichFilePreviewProps) {
           path={props.path}
           kind={kind() as "markdown" | "mermaid" | "html"}
           content={props.content}
-          onOpenInPreview={props.onOpenInPreview}
           onOpenFile={props.onOpenFile}
         />
       </Show>

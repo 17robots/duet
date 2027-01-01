@@ -204,5 +204,3 @@ export function applyReorderColumnByDrop(
   list.splice(toIdx, 0, moved);
   return { ...prev, [ws]: list };
 }
-
-export { normalizeWorkspaceSlug } from "@duet/core/triage";

@@ -52,6 +52,7 @@ export type ControlsTab =
   | "advanced";
 
 interface ControlsModalProps {
+  visible?: boolean;
   host: PairedHost;
   connected?: boolean;
   workspace: string;
@@ -227,6 +228,7 @@ function SettingsNavRow({
 }
 
 export function ControlsModal({
+  visible = true,
   host,
   connected = true,
   workspace,
@@ -257,8 +259,10 @@ export function ControlsModal({
   const insets = useSafeAreaInsets();
   const [activeTab, setActiveTab] = useState<ControlsTab>(initialTab);
   useEffect(() => {
-    setActiveTab(initialTab);
-  }, [initialTab]);
+    if (visible) {
+      setActiveTab(initialTab);
+    }
+  }, [visible, initialTab]);
 
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);

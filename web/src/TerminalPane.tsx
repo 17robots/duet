@@ -18,7 +18,6 @@ import {
   loadXterm,
   markTerminalDisposing,
   peekInitialPtySize,
-  preloadXtermRuntime,
   scheduleTerminalDispose,
   setCachedCellMetrics,
   stashDetachedTerminal,
@@ -264,11 +263,6 @@ function readXtermTheme(forceRefresh = false): ITheme {
   cachedXtermTheme = resolved;
   cachedXtermThemeKey = cacheKey;
   return resolved;
-}
-
-/** Eagerly warms @xterm/xterm + core addons in the background or alongside POST /api/terminals. */
-export function preloadTerminalRuntime(): Promise<void> {
-  return preloadXtermRuntime();
 }
 
 const SEARCH_DECORATIONS: NonNullable<ISearchOptions["decorations"]> = {

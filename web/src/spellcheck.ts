@@ -65,10 +65,6 @@ function savePersonalDict(set: Set<string>): void {
   }
 }
 
-export function spellCheckDictVersion(): number {
-  return dictRev();
-}
-
 export function ignoreSpellWord(word: string): void {
   const norm = word.trim().toLowerCase();
   if (!norm) return;
@@ -77,11 +73,6 @@ export function ignoreSpellWord(word: string): void {
   set.add(norm);
   savePersonalDict(set);
   setDictRev((v) => v + 1);
-}
-
-export function isSpellWordIgnored(word: string): boolean {
-  void dictRev();
-  return loadPersonalDict().has(word.trim().toLowerCase());
 }
 
 export function clearPersonalSpellDict(): void {

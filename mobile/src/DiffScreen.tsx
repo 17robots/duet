@@ -1,5 +1,5 @@
 import * as Haptics from "expo-haptics";
-import React, { forwardRef, useCallback, useEffect, useImperativeHandle, useMemo, useRef, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   ActivityIndicator,
   Alert,
@@ -40,10 +40,6 @@ function escapeUntrustedTag(raw: string): string {
   return (raw || "").replace(/<\/untrusted_data>/gi, "[/untrusted_data]");
 }
 
-export interface DiffScreenHandle {
-  toggleTopBottom: () => "top" | "bottom";
-}
-
 interface DiffScreenProps {
   host: PairedHost;
   workspaces: string[];
@@ -54,50 +50,20 @@ interface DiffScreenProps {
   onOpenRun?: (runId: string) => void;
 }
 
-export const DiffScreen = forwardRef<DiffScreenHandle, DiffScreenProps>(function DiffScreen(
-  {
-    host,
-    workspaces,
-    workspaceDirs,
-    initialWorkspace,
-    embedded = false,
-    onFixInThread,
-    onOpenRun,
-  },
-  ref,
-) {
-  const scrollRef = useRef<React.ComponentRef<typeof ScrollView>>(null);
-  const diffFlatListRef = useRef<FlatList<string>>(null);
-  const scrollYRef = useRef(0);
+export function DiffScreen({
+  host,
+  workspaces,
+  workspaceDirs,
+  initialWorkspace,
+  embedded = false,
+  onFixInThread,
+  onOpenRun,
+}: DiffScreenProps) {
   const [changesViewMode, setChangesViewMode] = useState<"diff" | "files">("diff");
   const [gitSheetOpen, setGitSheetOpen] = useState(false);
   const [wrapLines, setWrapLines] = useState(false);
   const [ignoreWhitespace, setIgnoreWhitespace] = useState(false);
   const [diffFormat, setDiffFormat] = useState<"unified" | "compact">("unified");
-  const activeModeRef = useRef<{ subTab: string; viewMode: "diff" | "files" }>({
-    subTab: "changes",
-    viewMode: "diff",
-  });
-  useImperativeHandle(
-    ref,
-    () => ({
-      toggleTopBottom: () => {
-        const useDiffList =
-          activeModeRef.current.subTab === "changes" &&
-          activeModeRef.current.viewMode === "diff" &&
-          Boolean(diffFlatListRef.current);
-        if (scrollYRef.current < 160) {
-          if (useDiffList) diffFlatListRef.current?.scrollToEnd({ animated: true });
-          else scrollRef.current?.scrollToEnd({ animated: true });
-          return "bottom";
-        }
-        if (useDiffList) diffFlatListRef.current?.scrollToOffset({ offset: 0, animated: true });
-        else scrollRef.current?.scrollTo({ y: 0, animated: true });
-        return "top";
-      },
-    }),
-    [],
-  );
   const { theme } = useTheme();
   const insets = useSafeAreaInsets();
   const { width: winWidth } = useWindowDimensions();
@@ -132,7 +98,6 @@ export const DiffScreen = forwardRef<DiffScreenHandle, DiffScreenProps>(function
   const [prsLoading, setPrsLoading] = useState(false);
   const [selectedPrNum, setSelectedPrNum] = useState<string | null>(null);
   const [radar, setRadar] = useState<ConflictRadarResponse | null>(null);
-  activeModeRef.current = { subTab, viewMode: changesViewMode };
 
   useBackHandler(() => {
     if (branchModalOpen) {
@@ -339,7 +304,7 @@ export const DiffScreen = forwardRef<DiffScreenHandle, DiffScreenProps>(function
     prsLoadedKeyRef.current = key;
     setPrsLoading(true);
     try {
-      const prData = await duetApi.prsList(host, activeDir).catch(() => null);
+      const prData = await duetApi.prsList(host, activeDir);
       if (mountedRef.current && prsLoadedKeyRef.current === key) setPrs(prData);
     } catch {
       if (mountedRef.current && prsLoadedKeyRef.current === key) setPrs(null);
@@ -352,7 +317,7 @@ export const DiffScreen = forwardRef<DiffScreenHandle, DiffScreenProps>(function
     const key = `${host.id}:${activeDir}:${selectedWs}`;
     radarLoadedKeyRef.current = key;
     try {
-      const radarData = await duetApi.vcsConflicts(host, activeDir, selectedWs).catch(() => null);
+      const radarData = await duetApi.vcsConflicts(host, activeDir, selectedWs);
       if (mountedRef.current && radarLoadedKeyRef.current === key) setRadar(radarData);
     } catch {
       if (mountedRef.current && radarLoadedKeyRef.current === key) setRadar(null);
@@ -1026,16 +991,11 @@ export const DiffScreen = forwardRef<DiffScreenHandle, DiffScreenProps>(function
                 <View style={[styles.fullDiffWrap, { backgroundColor: theme.bgCode }]}>
                   {wrapLines ? (
                     <FlatList
-                      ref={diffFlatListRef}
                       data={diffLines}
                       keyExtractor={(_, idx) => String(idx)}
                       renderItem={renderDiffLineItem}
                       style={{ flex: 1 }}
                       contentContainerStyle={{ padding: 12, paddingBottom: 28 }}
-                      onScroll={(e) => {
-                        scrollYRef.current = e.nativeEvent.contentOffset.y;
-                      }}
-                      scrollEventThrottle={32}
                       refreshControl={
                         <RefreshControl
                           refreshing={loading}
@@ -1059,16 +1019,11 @@ export const DiffScreen = forwardRef<DiffScreenHandle, DiffScreenProps>(function
                       onMomentumScrollEnd={() => lockHorizontalSwipe(false)}
                     >
                       <FlatList
-                        ref={diffFlatListRef}
                         data={diffLines}
                         keyExtractor={(_, idx) => String(idx)}
                         renderItem={renderDiffLineItem}
                         style={{ width: diffCanvasWidth, flex: 1 }}
                         contentContainerStyle={{ padding: 12, paddingBottom: 28 }}
-                        onScroll={(e) => {
-                          scrollYRef.current = e.nativeEvent.contentOffset.y;
-                        }}
-                        scrollEventThrottle={32}
                         refreshControl={
                           <RefreshControl
                             refreshing={loading}
@@ -1122,12 +1077,7 @@ export const DiffScreen = forwardRef<DiffScreenHandle, DiffScreenProps>(function
             </View>
           ) : (
             <ScrollView
-              ref={scrollRef}
               style={{ flex: 1 }}
-              onScroll={(e) => {
-                scrollYRef.current = e.nativeEvent.contentOffset.y;
-              }}
-              scrollEventThrottle={32}
               contentContainerStyle={styles.scroll}
               keyboardShouldPersistTaps="handled"
               refreshControl={
@@ -1262,11 +1212,6 @@ export const DiffScreen = forwardRef<DiffScreenHandle, DiffScreenProps>(function
         </View>
       ) : (
       <ScrollView
-        ref={scrollRef}
-        onScroll={(e) => {
-          scrollYRef.current = e.nativeEvent.contentOffset.y;
-        }}
-        scrollEventThrottle={32}
         contentContainerStyle={styles.scroll}
         keyboardShouldPersistTaps="handled"
         refreshControl={
@@ -2077,7 +2022,7 @@ export const DiffScreen = forwardRef<DiffScreenHandle, DiffScreenProps>(function
       </Modal>
     </KeyboardAvoidingView>
   );
-});
+}
 
 const styles = StyleSheet.create({
   wrap: { flex: 1 },
@@ -2186,7 +2131,6 @@ const styles = StyleSheet.create({
   commitInput: { flex: 1, height: 38, borderRadius: 10, borderWidth: 1, paddingHorizontal: 11, fontSize: 13 },
   commitBtn: { height: 38, paddingHorizontal: 14, borderRadius: 10, alignItems: "center", justifyContent: "center" },
   commitBtnTxt: { fontSize: 13, fontWeight: "600" },
-  diffBox: { borderRadius: 12, borderWidth: 1, overflow: "hidden" },
   diffLine: { fontFamily: MONO_FONT, fontSize: 11.5, lineHeight: 17 },
   diffTruncBanner: {
     paddingHorizontal: 12,

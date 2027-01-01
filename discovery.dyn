@@ -26,9 +26,6 @@ nocopy struct AgyAuthCache {
 
 g_agy_auth_cache: sync.Locked<AgyAuthCache>
 
-fn init_discovery_globals() {
-}
-
 fn invalidate_agy_auth_cache() {
   c := sync.acquire(&g_agy_auth_cache)
   c.valid = false

@@ -2844,7 +2844,7 @@ fn compose_duet_system_prompt(
     prov_kind == "antigravity-cli"
   if needs_rules && ctx.rules_files.len > 0 && cwd.len > 0 && cwd != "." {
     rules_path := strings.format("{}/{}", trim_trailing_slash(cwd), ctx.rules_files[0])
-    raw_rules: str = read_text_capped(rules_path, 6 * KiB) catch ""
+    raw_rules: str = fs.read_text_bounded(rules_path, 6 * KiB) catch ""
     trimmed_rules := strings.trim(raw_rules)
     if trimmed_rules.len > 0 {
       strings.push_format(&b, "\n\n<project_rules file=\"{}\">\n{}\n</project_rules>", ctx.rules_files[0], trimmed_rules)

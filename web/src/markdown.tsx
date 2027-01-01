@@ -1,5 +1,5 @@
 import { For, Loading, Show, createEffect, createMemo, createSignal, lazy, onCleanup } from "solid-js";
-import { Portal } from "@solidjs/web";
+import { type JSX, Portal } from "@solidjs/web";
 import { marked } from "marked";
 import DOMPurify from "dompurify";
 import {
@@ -1503,19 +1503,12 @@ function downloadSvgAsPng(svgHtml: string, filename = "diagram.png") {
   img.src = url;
 }
 
-function MermaidFullscreenModal(props: { svg: string; title?: string; onClose: () => void }) {
-  const [scale, setScale] = createSignal(1);
-  const [offset, setOffset] = createSignal({ x: 0, y: 0 });
-  const [dragging, setDragging] = createSignal(false);
-  const [copiedSvg, setCopiedSvg] = createSignal(false);
-  let dragStart = { x: 0, y: 0, ox: 0, oy: 0 };
-
-  const clampScale = (s: number) => Math.max(0.25, Math.min(4, Math.round(s * 100) / 100));
-  const resetView = () => {
-    setScale(1);
-    setOffset({ x: 0, y: 0 });
-  };
-
+function FullscreenLightboxModal(props: {
+  frameStyle: string;
+  onClose: () => void;
+  onKeyDown?: (e: KeyboardEvent) => void;
+  children: JSX.Element;
+}) {
   createEffect(
     () => true,
     () => {
@@ -1523,15 +1516,8 @@ function MermaidFullscreenModal(props: { svg: string; title?: string; onClose: (
         if (e.key === "Escape") {
           e.preventDefault();
           props.onClose();
-        } else if (e.key === "+" || e.key === "=") {
-          e.preventDefault();
-          setScale((s) => clampScale(s * 1.2));
-        } else if (e.key === "-") {
-          e.preventDefault();
-          setScale((s) => clampScale(s / 1.2));
-        } else if (e.key === "0") {
-          e.preventDefault();
-          resetView();
+        } else {
+          props.onKeyDown?.(e);
         }
       };
       window.addEventListener("keydown", onKey);
@@ -1548,9 +1534,46 @@ function MermaidFullscreenModal(props: { svg: string; title?: string; onClose: (
       >
         <div
           class="lightbox-frame"
-          style="width:94vw;height:90vh;max-width:1600px;display:flex;flex-direction:column;background:var(--surface);border:1px solid var(--border-strong);border-radius:12px;overflow:hidden;"
+          style={props.frameStyle}
           onMouseDown={(e) => e.stopPropagation()}
         >
+          {props.children}
+        </div>
+      </div>
+    </Portal>
+  );
+}
+
+function MermaidFullscreenModal(props: { svg: string; title?: string; onClose: () => void }) {
+  const [scale, setScale] = createSignal(1);
+  const [offset, setOffset] = createSignal({ x: 0, y: 0 });
+  const [dragging, setDragging] = createSignal(false);
+  const [copiedSvg, setCopiedSvg] = createSignal(false);
+  let dragStart = { x: 0, y: 0, ox: 0, oy: 0 };
+
+  const clampScale = (s: number) => Math.max(0.25, Math.min(4, Math.round(s * 100) / 100));
+  const resetView = () => {
+    setScale(1);
+    setOffset({ x: 0, y: 0 });
+  };
+
+  return (
+    <FullscreenLightboxModal
+      frameStyle="width:94vw;height:90vh;max-width:1600px;display:flex;flex-direction:column;background:var(--surface);border:1px solid var(--border-strong);border-radius:12px;overflow:hidden;"
+      onClose={props.onClose}
+      onKeyDown={(e) => {
+        if (e.key === "+" || e.key === "=") {
+          e.preventDefault();
+          setScale((s) => clampScale(s * 1.2));
+        } else if (e.key === "-") {
+          e.preventDefault();
+          setScale((s) => clampScale(s / 1.2));
+        } else if (e.key === "0") {
+          e.preventDefault();
+          resetView();
+        }
+      }}
+    >
           <div
             class="lightbox-head"
             style="display:flex;align-items:center;gap:8px;padding:10px 14px;border-bottom:1px solid var(--border);background:var(--surface-elevated);"
@@ -1647,9 +1670,7 @@ function MermaidFullscreenModal(props: { svg: string; title?: string; onClose: (
               innerHTML={props.svg}
             />
           </div>
-        </div>
-      </div>
-    </Portal>
+    </FullscreenLightboxModal>
   );
 }
 
@@ -1877,35 +1898,14 @@ function CodeFullscreenModal(props: {
     Array.from({ length: lineCount() }, (_, i) => String(i + 1)).join("\n"),
   );
 
-  createEffect(
-    () => true,
-    () => {
-      const onKey = (e: KeyboardEvent) => {
-        if (e.key === "Escape") {
-          e.preventDefault();
-          props.onClose();
-        }
-      };
-      window.addEventListener("keydown", onKey);
-      return () => window.removeEventListener("keydown", onKey);
-    },
-  );
-
   const wrapStyle = () =>
     wrapped() ? "white-space:pre-wrap;overflow-wrap:anywhere;word-break:break-word;" : undefined;
 
   return (
-    <Portal mount={document.body}>
-      <div
-        class="modal-backdrop lightbox-backdrop"
-        style="position:fixed;inset:0;z-index:1200;background:rgba(6,8,12,0.82);display:flex;align-items:center;justify-content:center;padding:20px;"
-        onMouseDown={() => props.onClose()}
-      >
-        <div
-          class="lightbox-frame"
-          style="width:92vw;height:88vh;max-width:1400px;display:flex;flex-direction:column;background:var(--code-bg, var(--surface));border:1px solid var(--border-strong);border-radius:12px;overflow:hidden;"
-          onMouseDown={(e) => e.stopPropagation()}
-        >
+    <FullscreenLightboxModal
+      frameStyle="width:92vw;height:88vh;max-width:1400px;display:flex;flex-direction:column;background:var(--code-bg, var(--surface));border:1px solid var(--border-strong);border-radius:12px;overflow:hidden;"
+      onClose={props.onClose}
+    >
           <div
             class="lightbox-head"
             style="display:flex;align-items:center;gap:8px;padding:10px 14px;border-bottom:1px solid var(--border);background:var(--surface-elevated);"
@@ -1971,9 +1971,7 @@ function CodeFullscreenModal(props: {
               </pre>
             </Show>
           </div>
-        </div>
-      </div>
-    </Portal>
+    </FullscreenLightboxModal>
   );
 }
 
@@ -1989,20 +1987,6 @@ function TableFullscreenModal(props: { data: FullscreenTableData; onClose: () =>
   const [compact, setCompact] = createSignal(false);
   const [copiedFmt, setCopiedFmt] = createSignal("");
   let tableRef: HTMLTableElement | undefined;
-
-  createEffect(
-    () => true,
-    () => {
-      const onKey = (e: KeyboardEvent) => {
-        if (e.key === "Escape") {
-          e.preventDefault();
-          props.onClose();
-        }
-      };
-      window.addEventListener("keydown", onKey);
-      return () => window.removeEventListener("keydown", onKey);
-    },
-  );
 
   const visibleRows = createMemo(() => {
     const q = filter().trim().toLowerCase();
@@ -2051,17 +2035,10 @@ function TableFullscreenModal(props: { data: FullscreenTableData; onClose: () =>
   };
 
   return (
-    <Portal mount={document.body}>
-      <div
-        class="modal-backdrop lightbox-backdrop"
-        style="position:fixed;inset:0;z-index:1200;background:rgba(6,8,12,0.82);display:flex;align-items:center;justify-content:center;padding:20px;"
-        onMouseDown={() => props.onClose()}
-      >
-        <div
-          class="lightbox-frame"
-          style="width:94vw;height:90vh;max-width:1600px;display:flex;flex-direction:column;background:var(--surface);border:1px solid var(--border-strong);border-radius:12px;overflow:hidden;"
-          onMouseDown={(e) => e.stopPropagation()}
-        >
+    <FullscreenLightboxModal
+      frameStyle="width:94vw;height:90vh;max-width:1600px;display:flex;flex-direction:column;background:var(--surface);border:1px solid var(--border-strong);border-radius:12px;overflow:hidden;"
+      onClose={props.onClose}
+    >
           <div
             class="lightbox-head"
             style="display:flex;align-items:center;flex-wrap:wrap;gap:8px;padding:10px 14px;border-bottom:1px solid var(--border);background:var(--surface-elevated);"
@@ -2128,9 +2105,7 @@ function TableFullscreenModal(props: { data: FullscreenTableData; onClose: () =>
               </tbody>
             </table>
           </div>
-        </div>
-      </div>
-    </Portal>
+    </FullscreenLightboxModal>
   );
 }
 
@@ -2468,6 +2443,31 @@ function ProseSegment(props: {
     );
   });
 
+  let disposed = false;
+  const hydratedBlobs = new Map<string, { url: string; revoke: () => void }>();
+  const inFlight = new Map<string, AbortController | null>();
+
+  const revokeEntry = (authSrc: string) => {
+    const entry = hydratedBlobs.get(authSrc);
+    if (entry) {
+      hydratedBlobs.delete(authSrc);
+      try {
+        entry.revoke();
+      } catch {}
+    }
+    const ctrl = inFlight.get(authSrc);
+    if (ctrl !== undefined) {
+      inFlight.delete(authSrc);
+      ctrl?.abort();
+    }
+  };
+
+  onCleanup(() => {
+    disposed = true;
+    for (const authSrc of Array.from(inFlight.keys())) revokeEntry(authSrc);
+    for (const authSrc of Array.from(hydratedBlobs.keys())) revokeEntry(authSrc);
+  });
+
   createEffect(
     () => html(),
     (nextHtml) => {
@@ -2477,63 +2477,87 @@ function ProseSegment(props: {
         patchStreamingDom(root, nextHtml);
         lastAppliedHtml = nextHtml;
       }
-      if (!nextHtml.includes("data-auth-src")) return;
+      if (!nextHtml.includes("data-auth-src")) {
+        if (!props.isLiveTail) {
+          for (const authSrc of Array.from(inFlight.keys())) revokeEntry(authSrc);
+          for (const authSrc of Array.from(hydratedBlobs.keys())) revokeEntry(authSrc);
+        }
+        return;
+      }
       const mediaEls = Array.from(
         root.querySelectorAll<HTMLImageElement | HTMLVideoElement | HTMLAudioElement>(
           "img[data-auth-src], video[data-auth-src], audio[data-auth-src]",
         ),
       );
-      if (mediaEls.length === 0) return;
-
-      let cancelled = false;
-      const ctrl = typeof AbortController !== "undefined" ? new AbortController() : null;
-      const revokers: Array<() => void> = [];
-      const revokeAll = () => {
-        while (revokers.length > 0) {
-          const fn = revokers.pop();
-          try {
-            fn?.();
-          } catch {}
+      if (mediaEls.length === 0) {
+        if (!props.isLiveTail) {
+          for (const authSrc of Array.from(inFlight.keys())) revokeEntry(authSrc);
+          for (const authSrc of Array.from(hydratedBlobs.keys())) revokeEntry(authSrc);
         }
-      };
+        return;
+      }
 
-      const byUrl = new Map<string, Array<HTMLImageElement | HTMLVideoElement | HTMLAudioElement>>();
+      const activeAuthSrcs = new Set<string>();
+      const neededUrls = new Set<string>();
       for (const el of mediaEls) {
-        if ((el.getAttribute("src") || "").startsWith("blob:")) continue;
         const authSrc = (el.getAttribute("data-auth-src") || "").trim();
         const isSvg = /\.svg(?:[?#]|$)/i.test(authSrc);
         if (!authSrc || (!needsAuthorizedFetch(authSrc) && !isSvg)) continue;
-        const list = byUrl.get(authSrc);
-        if (list) list.push(el);
-        else byUrl.set(authSrc, [el]);
+        activeAuthSrcs.add(authSrc);
+        const existing = hydratedBlobs.get(authSrc);
+        if (existing) {
+          if (el.getAttribute("src") !== existing.url) {
+            el.src = existing.url;
+          }
+          continue;
+        }
+        if ((el.getAttribute("src") || "").startsWith("blob:")) continue;
+        neededUrls.add(authSrc);
       }
 
-      if (byUrl.size === 0) return;
+      if (!props.isLiveTail) {
+        for (const authSrc of Array.from(hydratedBlobs.keys())) {
+          if (!activeAuthSrcs.has(authSrc)) revokeEntry(authSrc);
+        }
+        for (const authSrc of Array.from(inFlight.keys())) {
+          if (!activeAuthSrcs.has(authSrc)) revokeEntry(authSrc);
+        }
+      }
 
-      for (const [authSrc, els] of byUrl) {
+      for (const authSrc of neededUrls) {
+        if (inFlight.has(authSrc) || hydratedBlobs.has(authSrc)) continue;
+        const ctrl = typeof AbortController !== "undefined" ? new AbortController() : null;
+        inFlight.set(authSrc, ctrl);
         void fetchAuthorizedBlobUrl(authSrc, { signal: ctrl?.signal })
           .then((res) => {
-            if (cancelled) {
+            inFlight.delete(authSrc);
+            if (disposed) {
               res.revoke();
               return;
             }
-            revokers.push(res.revoke);
-            for (const el of els) {
-              if (el.isConnected) {
+            const prev = hydratedBlobs.get(authSrc);
+            if (prev) {
+              try {
+                prev.revoke();
+              } catch {}
+            }
+            hydratedBlobs.set(authSrc, res);
+            const curRoot = containerRef;
+            if (!curRoot) return;
+            const matching = curRoot.querySelectorAll<
+              HTMLImageElement | HTMLVideoElement | HTMLAudioElement
+            >("img[data-auth-src], video[data-auth-src], audio[data-auth-src]");
+            for (const el of matching) {
+              if ((el.getAttribute("data-auth-src") || "").trim() === authSrc && el.isConnected) {
                 el.src = res.url;
               }
             }
           })
           .catch(() => {
+            inFlight.delete(authSrc);
             // Ignore aborted or failed media loads
           });
       }
-
-      return () => {
-        cancelled = true;
-        ctrl?.abort();
-        revokeAll();
-      };
     },
   );
 

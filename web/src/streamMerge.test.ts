@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { LIVE_EVENTS_CAP, mergeIntoEventsAndSteps, shallowRecordEquals } from "./streamMerge";
+import { LIVE_EVENTS_CAP, mergeStreamBatch as mergeIntoEventsAndSteps, shallowRecordEquals } from "@duet/core/stream";
 import type { EventRecord, StepRecord } from "./types";
 
 function mkStep(id: string, output = ""): StepRecord {

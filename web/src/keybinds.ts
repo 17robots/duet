@@ -444,17 +444,6 @@ export function getWhenClause(
   return KEYBIND_DEFS.find((d) => d.id === action)?.defaultWhen ?? "";
 }
 
-/** Sets a custom chord (pass "" to unassign the action). Returns the updated KeybindMap. */
-export function setCustomChord(
-  action: KeybindActionId,
-  chord: string,
-  map?: KeybindMap,
-): KeybindMap {
-  const next: KeybindMap = { ...(map ?? loadKeybinds()), [action]: chord.trim() };
-  saveKeybinds(next);
-  return next;
-}
-
 export function unassignAction(action: KeybindActionId, map?: KeybindMap): KeybindMap {
   const cfg = loadKeybindsV2();
   const nextBindings: KeybindMap = { ...(map ?? cfg.bindings), [action]: "" };

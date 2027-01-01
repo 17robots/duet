@@ -1,5 +1,6 @@
+import * as Clipboard from "expo-clipboard";
 import * as Haptics from "expo-haptics";
-import React, { memo, useEffect, useRef, useState } from "react";
+import React, { memo, useCallback, useEffect, useRef, useState } from "react";
 import {
   AccessibilityInfo,
   Alert,
@@ -34,12 +35,55 @@ export function pressStyle(pressed: boolean, scale = 0.97): ViewStyle | undefine
   };
 }
 
-/**
- * Defer presenting a second `<Modal>` after dismissing an open `<Modal>`.
+/** Defer presenting a second `<Modal>` after dismissing an open `<Modal>`.
  * On iOS, UIKit drops or freezes modal presentation if two modals transition in the same frame.
  */
 export function deferModal(fn: () => void): void {
   setTimeout(fn, Platform.OS === "ios" ? 320 : 40);
+}
+
+/** Copy text to clipboard with haptic feedback and an auto-resetting `copied` flag (1400ms). */
+export function useCopyFeedback(haptic: "light" | "success" = "light") {
+  const [copied, setCopied] = useState(false);
+  const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (timerRef.current) {
+        clearTimeout(timerRef.current);
+        timerRef.current = null;
+      }
+    };
+  }, []);
+
+  const resetCopied = useCallback(() => {
+    if (timerRef.current) {
+      clearTimeout(timerRef.current);
+      timerRef.current = null;
+    }
+    setCopied(false);
+  }, []);
+
+  const copy = useCallback(
+    async (text: string) => {
+      if (!text) return;
+      await Clipboard.setStringAsync(text);
+      if (haptic === "success") {
+        void Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
+      } else {
+        void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
+      }
+      setCopied(true);
+      if (timerRef.current) clearTimeout(timerRef.current);
+      timerRef.current = setTimeout(() => {
+        timerRef.current = null;
+        setCopied(false);
+      }, 1400);
+    },
+    [haptic],
+  );
+
+  return { copied, copy, resetCopied };
 }
 
 /** Pick crisp dark or white foreground text for a solid hex fill color (e.g. pastel ok/warn badges). */

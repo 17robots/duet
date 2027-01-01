@@ -325,8 +325,7 @@ export const duetApi = {
       body: JSON.stringify(settings),
     }),
   listSchedules: coreBound.schedulesList,
-  toggleSchedule: (host: PairedHost, id: string, enabled: boolean) =>
-    coreBound.scheduleToggle(host, id, enabled),
+  toggleSchedule: coreBound.scheduleToggle,
 };
 
 export interface RnEventStreamControl {

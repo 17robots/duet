@@ -1,4 +1,3 @@
-import * as Clipboard from "expo-clipboard";
 import * as Haptics from "expo-haptics";
 import React, { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
@@ -44,7 +43,7 @@ import {
 import { HORIZONTAL_SWIPE_LOCK_PROPS } from "./tableUtils";
 import { MONO_FONT, useTheme } from "./theme";
 import type { PairedHost } from "./types";
-import { pressStyle } from "./ui";
+import { pressStyle, useCopyFeedback } from "./ui";
 import { ZoomableImage } from "./ZoomableImage";
 
 let mobileFrameSeq = 0;
@@ -493,7 +492,7 @@ export const MobileHtmlRenderCard = memo(function MobileHtmlRenderCard({
   const [manualLayoutMode, setManualLayoutMode] = useState<HtmlLayoutMode | null>(null);
   const [reloadNonce, setReloadNonce] = useState(0);
   const [webViewErr, setWebViewErr] = useState("");
-  const [copied, setCopied] = useState(false);
+  const { copied, copy } = useCopyFeedback("success");
   const lastReloadRef = useRef(0);
 
   const detectedLayout = useMemo(
@@ -605,14 +604,10 @@ export const MobileHtmlRenderCard = memo(function MobileHtmlRenderCard({
     });
   }, [html, lang, layoutMode, onExpandFullscreen, rawSource, stageWidth, title, url]);
 
-  const handleCopy = useCallback(async () => {
-    const src = rawSource || html || "";
-    if (!src) return;
-    await Clipboard.setStringAsync(src);
-    void Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
-    setCopied(true);
-    setTimeout(() => setCopied(false), 1400);
-  }, [html, rawSource]);
+  const handleCopy = useCallback(
+    () => copy(rawSource || html || ""),
+    [copy, html, rawSource],
+  );
 
   const displayTitle = (title || "Interactive HTML").trim() || "Interactive HTML";
   const showLayoutToggle = lang !== "svg" && lang !== "mermaid" && viewMode === "live";
@@ -852,7 +847,6 @@ export interface MobileHtmlFullscreenModalProps {
   payload: MobileHtmlFullscreenPayload | null;
   host?: PairedHost;
   onClose: () => void;
-  onPreviewImage?: (source: AuthImageSource, alt: string) => void;
   imagePreviewOpen?: boolean;
 }
 
@@ -877,7 +871,7 @@ export const MobileHtmlFullscreenModal = memo(function MobileHtmlFullscreenModal
   const [zoomPct, setZoomPct] = useState(100);
   const [reloadNonce, setReloadNonce] = useState(0);
   const [webViewErr, setWebViewErr] = useState("");
-  const [copied, setCopied] = useState(false);
+  const { copied, copy, resetCopied } = useCopyFeedback("success");
 
   // Inline image lightbox overlay (rendered inside this Modal so iOS never presents two concurrent <Modal>s)
   const [inlineLightbox, setInlineLightbox] = useState<{ source: AuthImageSource; name: string } | null>(null);
@@ -934,7 +928,7 @@ export const MobileHtmlFullscreenModal = memo(function MobileHtmlFullscreenModal
     setPngUrl("");
     setPngErr("");
     setPngLoading(false);
-    setCopied(false);
+    resetCopied();
 
     if (payload.html) {
       setRawHtml(payload.html);
@@ -1055,13 +1049,7 @@ export const MobileHtmlFullscreenModal = memo(function MobileHtmlFullscreenModal
     [desktopFitZoom],
   );
 
-  const handleCopy = useCallback(async () => {
-    if (!rawHtml) return;
-    await Clipboard.setStringAsync(rawHtml);
-    void Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
-    setCopied(true);
-    setTimeout(() => setCopied(false), 1400);
-  }, [rawHtml]);
+  const handleCopy = useCallback(() => copy(rawHtml), [copy, rawHtml]);
 
   const pngImgSrc = pngUrl ? authImageSource(host, pngUrl) : null;
   const showLayoutToggle = payload?.lang !== "svg" && payload?.lang !== "mermaid";

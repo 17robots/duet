@@ -33,6 +33,26 @@ function modelCompositeKey(provider: string, id: string): string {
   return `${provider}::${id}`;
 }
 
+function attachPopoverDismiss(getRoot: () => HTMLElement | undefined, onDismiss: () => void): () => void {
+  const onDocClick = (e: MouseEvent) => {
+    const root = getRoot();
+    if (root && !root.contains(e.target as Node)) onDismiss();
+  };
+  const onKey = (e: KeyboardEvent) => {
+    if (e.key === "Escape") {
+      e.preventDefault();
+      e.stopPropagation();
+      onDismiss();
+    }
+  };
+  window.addEventListener("mousedown", onDocClick);
+  window.addEventListener("keydown", onKey, true);
+  return () => {
+    window.removeEventListener("mousedown", onDocClick);
+    window.removeEventListener("keydown", onKey, true);
+  };
+}
+
 function readStringSet(key: string): string[] {
   try {
     const raw = typeof localStorage !== "undefined" ? localStorage.getItem(key) : null;
@@ -353,24 +373,7 @@ export function ModelPicker(props: ModelPickerProps) {
         searchRef?.focus();
         scrollActiveIntoView(selectedIdx);
       });
-      const onDocClick = (e: MouseEvent) => {
-        if (rootRef && !rootRef.contains(e.target as Node)) {
-          setOpen(false);
-        }
-      };
-      const onKey = (e: KeyboardEvent) => {
-        if (e.key === "Escape") {
-          e.preventDefault();
-          e.stopPropagation();
-          setOpen(false);
-        }
-      };
-      window.addEventListener("mousedown", onDocClick);
-      window.addEventListener("keydown", onKey, true);
-      return () => {
-        window.removeEventListener("mousedown", onDocClick);
-        window.removeEventListener("keydown", onKey, true);
-      };
+      return attachPopoverDismiss(() => rootRef, () => setOpen(false));
     },
   );
 
@@ -724,22 +727,7 @@ export function ModePicker(props: ModePickerProps) {
     () => open(),
     (isOpen) => {
       if (!isOpen) return;
-      const onDocClick = (e: MouseEvent) => {
-        if (rootRef && !rootRef.contains(e.target as Node)) setOpen(false);
-      };
-      const onKey = (e: KeyboardEvent) => {
-        if (e.key === "Escape") {
-          e.preventDefault();
-          e.stopPropagation();
-          setOpen(false);
-        }
-      };
-      window.addEventListener("mousedown", onDocClick);
-      window.addEventListener("keydown", onKey, true);
-      return () => {
-        window.removeEventListener("mousedown", onDocClick);
-        window.removeEventListener("keydown", onKey, true);
-      };
+      return attachPopoverDismiss(() => rootRef, () => setOpen(false));
     },
   );
 
@@ -883,22 +871,7 @@ export function EffortModePicker(props: EffortModePickerProps) {
     () => open(),
     (isOpen) => {
       if (!isOpen) return;
-      const onDocClick = (e: MouseEvent) => {
-        if (rootRef && !rootRef.contains(e.target as Node)) setOpen(false);
-      };
-      const onKey = (e: KeyboardEvent) => {
-        if (e.key === "Escape") {
-          e.preventDefault();
-          e.stopPropagation();
-          setOpen(false);
-        }
-      };
-      window.addEventListener("mousedown", onDocClick);
-      window.addEventListener("keydown", onKey, true);
-      return () => {
-        window.removeEventListener("mousedown", onDocClick);
-        window.removeEventListener("keydown", onKey, true);
-      };
+      return attachPopoverDismiss(() => rootRef, () => setOpen(false));
     },
   );
 

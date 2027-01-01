@@ -8,7 +8,6 @@ import { terminalStreamHub, type TerminalSubscriptionHandle } from "./terminalSt
 import {
   type AppearanceMode,
   type AppearancePrefs,
-  isWelcomeCompleted,
   loadAppearance,
   markWelcomeCompleted,
   saveAndApplyAppearance,
@@ -18,8 +17,6 @@ import type { DiscoveredProject, DiscoveredTool } from "./types";
 import { CORE_AGENTS, canRunAgentCommand, isAgentCardReady } from "./day1Presets";
 import { safeExternalOpenUrl } from "./urlSafety";
 import { loadXterm } from "./xtermRuntime";
-
-export { CORE_AGENTS, canRunAgentCommand, isAgentCardReady, isWelcomeCompleted, markWelcomeCompleted };
 
 export interface WelcomeWizardProps {
   open: boolean;
@@ -430,6 +427,7 @@ export function WelcomeWizard(props: WelcomeWizardProps) {
       setAppearanceMode(cur.appearanceMode ?? "system");
       setSendShortcut(cur.sendShortcut ?? "enter");
       setFollowUpMode(cur.followUpMode ?? "queue");
+      setInterfaceMode(normalizeInterfaceMode(cur.interfaceMode));
 
       const onKey = (e: KeyboardEvent) => {
         if (e.key === "Escape") {

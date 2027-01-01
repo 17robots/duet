@@ -104,13 +104,17 @@ fn render_shell_template(template: str, input: str, steps: []const StepRecord) s
   return render_template_impl(template, input, steps, true)
 }
 
-struct StepWorkerArgs {
-  eng: *Engine,
-  run_id: [64]u8,
-  run_id_len: usize,
-  step_id: [64]u8,
-  step_id_len: usize,
-  done_flag: *sync.Mutex,
+fn dispatch_run_notifications(eng: *Engine, run_id: str, event_kind: str, check_bridge: bool, bridge_ok: bool) {
+  need_notify := has_enabled_webhooks_db(eng) || has_active_push_tokens_db(eng) || check_bridge
+  if !need_notify { return }
+  region {
+    r := get_run(eng, run_id) catch { return }
+    fire_webhooks(eng, event_kind, &r)
+    fire_mobile_push(eng, event_kind, &r)
+    if check_bridge {
+      notify_messaging_bridge(eng, &r, bridge_ok)
+    }
+  }
 }
 
 fn should_mark_run_failed(steps: []const StepRecord) bool {
@@ -691,25 +695,7 @@ fn run_coordinator_loop(eng: *Engine, run_id: str) {
           if should_mark_run_failed(steps) {
             update_run_status(eng, run_id, "failed", "One or more steps failed", true)
             emit_event(eng, run_id, "", "run_failed", "Run finished with failures")
-            need_notify := has_enabled_webhooks_db(eng) ||
-              has_active_push_tokens_db(eng) ||
-              (run.workspace == "home" && run.interaction_mode == "conductor")
-            if need_notify {
-              has_end := true
-              r_end := RunRecord{}
-              for {
-                r_end = get_run(eng, run_id) catch {
-                  has_end = false
-                  break
-                }
-                break
-              }
-              if has_end {
-                fire_webhooks(eng, "failed", &r_end)
-                fire_mobile_push(eng, "failed", &r_end)
-                notify_messaging_bridge(eng, &r_end, false)
-              }
-            }
+            dispatch_run_notifications(eng, run_id, "failed", run.workspace == "home" && run.interaction_mode == "conductor", false)
           } else {
             if is_run_cancelled(eng, run_id) { break }
             // Optional post-edit lifecycle hook (e.g., formatter/linter) once per completed step wave
@@ -789,25 +775,7 @@ fn run_coordinator_loop(eng: *Engine, run_id: str) {
             if is_run_cancelled(eng, run_id) { break }
             update_run_status(eng, run_id, "completed", "", true)
             emit_event(eng, run_id, "", "run_completed", "Run completed")
-            need_notify := has_enabled_webhooks_db(eng) ||
-              has_active_push_tokens_db(eng) ||
-              (run.workspace == "home" && run.interaction_mode == "conductor")
-            if need_notify {
-              has_end := true
-              r_end := RunRecord{}
-              for {
-                r_end = get_run(eng, run_id) catch {
-                  has_end = false
-                  break
-                }
-                break
-              }
-              if has_end {
-                fire_webhooks(eng, "completed", &r_end)
-                fire_mobile_push(eng, "completed", &r_end)
-                notify_messaging_bridge(eng, &r_end, true)
-              }
-            }
+            dispatch_run_notifications(eng, run_id, "completed", run.workspace == "home" && run.interaction_mode == "conductor", true)
           }
           if run.parent_run_id.len > 0 {
             emit_event(eng, run.parent_run_id, "", "subagent_done", run_id)
@@ -818,21 +786,7 @@ fn run_coordinator_loop(eng: *Engine, run_id: str) {
         if waiting_count > 0 && running_count == 0 {
           if run.status != "waiting_approval" {
             update_run_status(eng, run_id, "waiting_approval", "", false)
-            if has_enabled_webhooks_db(eng) || has_active_push_tokens_db(eng) {
-              has_ap := true
-              r_ap := RunRecord{}
-              for {
-                r_ap = get_run(eng, run_id) catch {
-                  has_ap = false
-                  break
-                }
-                break
-              }
-              if has_ap {
-                fire_webhooks(eng, "approval", &r_ap)
-                fire_mobile_push(eng, "approval", &r_ap)
-              }
-            }
+            dispatch_run_notifications(eng, run_id, "approval", false, false)
           }
         } else if has_pending_run_prompts_db(eng, run_id) {
           if run.status != "waiting_input" {
@@ -1293,7 +1247,7 @@ fn check_config_hot_reload(eng: *Engine, watch: *ConfigWatchState) in region {
   watch.last_size = meta.size
   watch.has_stat = true
 
-  raw := read_text_capped(eng.config_path, 256 * KiB) catch ""
+  raw := fs.read_text_bounded(eng.config_path, 256 * KiB) catch ""
   if raw.len == 0 { return }
   h := hash_bytes_fnv(raw)
   if watch.last_hash == 0 {
@@ -1364,18 +1318,18 @@ fn cleanup_stale_secret_files(now_ms: i64) in region {
 fn reap_idle_shared_browser(now_ms: i64) in region {
   pid_path := ".duet/browser.pid"
   if !fs.exists(pid_path) { return }
-  raw_ts := read_text_capped(".duet/browser-last-used.txt", 128) catch ""
+  raw_ts := fs.read_text_bounded(".duet/browser-last-used.txt", 128) catch ""
   last_ms := parse.value<i64>(strings.trim(raw_ts)) catch 0
   idle_limit_ms: i64 = 5 * 60 * 1000
   if last_ms > 0 && now_ms - last_ms < idle_limit_ms { return }
 
-  raw_pid := read_text_capped(pid_path, 64) catch ""
+  raw_pid := fs.read_text_bounded(pid_path, 64) catch ""
   pid_txt := strings.trim(raw_pid)
   pid_num := parse.value<i64>(pid_txt) catch 0
   if pid_num > 1 {
     // Verify PID still belongs to Chrome/Chromium before signaling (prevents PID-reuse or tampered pid_file)
     cmd_path := strings.format("/proc/{}/cmdline", pid_num)
-    cmdline := strings.ascii_lower(read_text_capped(cmd_path, 512) catch "")
+    cmdline := strings.ascii_lower(fs.read_text_bounded(cmd_path, 512) catch "")
     is_chrome := strings.contains(cmdline, "chrom") || strings.contains(cmdline, "brave") || strings.contains(cmdline, "edge")
     if is_chrome {
       kill_exe: str = process.find_executable("kill") catch ""
@@ -1394,10 +1348,6 @@ fn reap_idle_shared_browser(now_ms: i64) in region {
   fs.remove(".duet/browser-last-used.txt") catch {}
 }
 
-// ============================================================
-// TELEGRAM & DISCORD BRIDGE TO PERSISTENT HOME CONDUCTOR
-// (0 CPU / 0 network overhead when unconfigured)
-// ============================================================
 fn send_telegram_message(bot_token: str, chat_id: str, text: str) bool in region {
   tok := strings.trim(bot_token)
   cid := strings.trim(chat_id)

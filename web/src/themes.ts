@@ -195,8 +195,6 @@ export interface AppearancePrefs {
   stripAgentCreditsOnMerge?: boolean;
 }
 
-export type UiPrefs = AppearancePrefs;
-
 const STORAGE_KEY = "duet.appearance.v1";
 
 function clampNum(val: unknown, min: number, max: number): number | undefined {
@@ -841,8 +839,6 @@ export function applyAppearance(prefs: AppearancePrefs): void {
   // Contrast & Glass opacity
   const contrastVal = prefs.contrast ?? 100;
   root.style.setProperty("--duet-contrast", String(contrastVal / 100));
-  root.style.setProperty("--duet-contrast-target", isLight ? "#000000" : "#ffffff");
-  root.style.setProperty("--duet-contrast-boost", `${Math.max(0, contrastVal - 100)}%`);
   root.setAttribute("data-contrast", contrastVal > 105 ? "high" : contrastVal < 95 ? "soft" : "normal");
   root.setAttribute("data-spellcheck", prefs.spellcheck === false ? "off" : "on");
 
@@ -943,7 +939,3 @@ export function applyAppearance(prefs: AppearancePrefs): void {
     window.dispatchEvent(new CustomEvent("duet:appearance-change", { detail: prefs }));
   }
 }
-
-export const loadUiPrefs = loadAppearance;
-export const saveAndApplyUiPrefs = saveAndApplyAppearance;
-export const applyUiPrefs = applyAppearance;

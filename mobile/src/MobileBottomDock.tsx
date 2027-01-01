@@ -11,10 +11,7 @@ import {
   Text,
   View,
 } from "react-native";
-import {
-  resolveDockGesture,
-  type DockSurface,
-} from "./mobileNavHelpers";
+import { resolveDockGesture } from "./mobileNavHelpers";
 import { MONO_FONT, useTheme } from "./theme";
 import { contrastOnFill, pressStyle, PulseDot } from "./ui";
 
@@ -26,13 +23,11 @@ export interface MobileBottomDockProps {
   hideOnKeyboard?: boolean;
   /** True while scrolling down to read: smoothly collapses to a thin interactive grabber strip. */
   scrollCollapsed?: boolean;
-  surface?: DockSurface;
   bottomInset: number;
   activeWorkspace: string;
   tabBadgeText: string;
   hasSiblingActivity?: boolean;
   waitingCount: number;
-  hasRun: boolean;
   liveSubCount?: number;
   canGlide?: boolean;
   prevTabLabel?: string | null;
@@ -42,11 +37,7 @@ export interface MobileBottomDockProps {
   onDockDragCancel?: () => void;
   onRevealDock?: () => void;
   onOpenTabSwitcher: () => void;
-  /** Optional double-tap on Tabs to bounce straight to the previously visited thread/pane. */
-  canPingPong?: boolean;
-  onPingPongLast?: () => void;
   onOpenOverview: () => void;
-  onJumpNextWaiting: () => void;
   onGoHome: () => void;
   onToggleHomeViewMode: () => void;
   onQuickTerminal?: () => void;
@@ -80,13 +71,11 @@ export const MobileBottomDock = memo(function MobileBottomDock({
   visible,
   hideOnKeyboard = false,
   scrollCollapsed = false,
-  surface: _surface,
   bottomInset,
   activeWorkspace,
   tabBadgeText,
   hasSiblingActivity = false,
   waitingCount,
-  hasRun: _hasRun,
   liveSubCount = 0,
   canGlide = false,
   prevTabLabel = null,
@@ -96,10 +85,7 @@ export const MobileBottomDock = memo(function MobileBottomDock({
   onDockDragCancel,
   onRevealDock,
   onOpenTabSwitcher,
-  canPingPong: _canPingPong = false,
-  onPingPongLast: _onPingPongLast,
   onOpenOverview,
-  onJumpNextWaiting: _onJumpNextWaiting,
   onGoHome,
   onToggleHomeViewMode,
   onQuickTerminal,
@@ -624,9 +610,6 @@ const styles = StyleSheet.create({
     justifyContent: "center",
     paddingHorizontal: 3,
     gap: 1.5,
-  },
-  signalPill: {
-    borderWidth: StyleSheet.hairlineWidth,
   },
   dockTopRow: {
     flexDirection: "row",

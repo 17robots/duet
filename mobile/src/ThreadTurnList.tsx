@@ -16,7 +16,7 @@ import {
   Text,
   View,
 } from "react-native";
-import { ActivityDrawer, formatDuration } from "./ActivityDrawer";
+import { ActivityDrawer } from "./ActivityDrawer";
 import { type AuthImageSource, authImageSource } from "./api";
 import { HORIZONTAL_SWIPE_LOCK_PROPS, MarkdownView, type MarkdownTableData } from "./MarkdownView";
 import { MobileHtmlRenderCard, type MobileHtmlFullscreenPayload } from "./MobileHtmlRenderCard";
@@ -39,20 +39,14 @@ import {
   parseUserTextAndImages,
   resolveStepUserPrompt,
   splitSearchHighlights,
-  summarizeMobileApproval,
   summarizePendingApprovalDetail,
   type MobileTurnDiffFile,
-  type ParsedAttachment,
   type ParsedUserChip,
 } from "./threadUtils";
 export {
-  formatDuration,
   isMobileToolApprovalPrompt,
   MobilePromptCard,
   parseUserTextAndImages,
-  summarizeMobileApproval,
-  type ParsedAttachment,
-  type ParsedUserChip,
 };
 import { animateLayoutEase, contrastOnFill, pressStyle } from "./ui";
 import type {
@@ -523,10 +517,6 @@ export interface TurnRowProps {
   isActiveFindMatch?: boolean;
   highlightQuery?: string;
   onToggleBookmark?: (stepId: string) => void;
-  onQuoteAssistant?: (text: string) => void;
-  onEditBranch?: (step: StepRecord, prevStepId: string, userText: string) => void;
-  onSaveSnippet?: (userText: string) => void;
-  onBranchSideFromTurn?: (turnOutput: string) => void;
   onRewindCheckpoint?: (opId: string) => void;
   onOpenDiff?: () => void;
 }
@@ -1712,17 +1702,6 @@ const styles = StyleSheet.create({
     borderRadius: 10,
     borderWidth: 1,
     padding: 11,
-  },
-  promptCard: {
-    borderRadius: 12,
-    borderWidth: 1,
-    padding: 12,
-    gap: 10,
-    marginVertical: 6,
-  },
-  promptTitle: {
-    fontSize: 14,
-    fontWeight: "600",
   },
   inlinePrRow: {
     flexDirection: "row",

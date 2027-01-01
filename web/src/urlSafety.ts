@@ -17,10 +17,6 @@ export function safeHttpUrl(raw: string | undefined | null): string | null {
   }
 }
 
-export function isSafeHttpUrl(url: string | undefined | null): boolean {
-  return safeHttpUrl(url) !== null;
-}
-
 /**
  * Validates URLs intended for <img> display or lightbox viewing:
  * allows http(s), blob:, same-origin relative /api/ paths, and raster data:image/*

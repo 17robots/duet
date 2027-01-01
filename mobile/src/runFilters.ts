@@ -43,7 +43,6 @@ export type MobileStateFilter =
 
 export type DrawerBucket = "active" | "snoozed" | "settled" | "vault";
 export type DrawerSubFilter = "all" | "active" | "waiting";
-export type DrawerSortMode = "updated" | "created";
 
 export function paneKindToBadge(k: WorkspacePaneItem["kind"]): MobileTileKind {
   switch (k) {
@@ -140,29 +139,6 @@ function isRunInDrawerBucket(
   return false;
 }
 
-export function computeDrawerScopeCounts(opts: {
-  runs: RunRecord[];
-  threadBucket: DrawerBucket;
-  selectedWsFilter: string | null;
-  unreadRunIds: Record<string, boolean>;
-  now?: number;
-}): { activeScopeCount: number; waitingScopeCount: number } {
-  if (opts.threadBucket === "vault") {
-    return { activeScopeCount: 0, waitingScopeCount: 0 };
-  }
-  const now = opts.now ?? Date.now();
-  let activeScopeCount = 0;
-  let waitingScopeCount = 0;
-  for (const r of opts.runs) {
-    if (!isRunInDrawerBucket(r, opts.threadBucket, now)) continue;
-    if (opts.selectedWsFilter && (r.workspace || "home") !== opts.selectedWsFilter) continue;
-    const unread = Boolean(opts.unreadRunIds[r.id]);
-    if (isMobileRunActive(r, unread)) activeScopeCount += 1;
-    if (isMobileRunWaiting(r, unread)) waitingScopeCount += 1;
-  }
-  return { activeScopeCount, waitingScopeCount };
-}
-
 export function computeBucketCounts(
   runs: RunRecord[],
   unreadRunIds: Record<string, boolean>,
@@ -194,50 +170,6 @@ export function computeBucketCounts(
     }
   }
   return { working, snoozed, settled, activeScopeCount, waitingScopeCount };
-}
-
-export function filterDrawerRuns(opts: {
-  runs: RunRecord[];
-  vaultRuns: RunRecord[];
-  threadBucket: DrawerBucket;
-  selectedWsFilter: string | null;
-  drawerSubFilter: DrawerSubFilter;
-  drawerSort: DrawerSortMode;
-  unreadRunIds: Record<string, boolean>;
-  searchQuery: string;
-  ftsHits: Record<string, boolean>;
-  now?: number;
-}): RunRecord[] {
-  if (opts.threadBucket === "vault") return opts.vaultRuns;
-  const now = opts.now ?? Date.now();
-  const q = opts.searchQuery.trim().toLowerCase();
-  const matchesDrawerFilters = (r: RunRecord) => {
-    if (!isRunInDrawerBucket(r, opts.threadBucket, now)) return false;
-    if (opts.selectedWsFilter && (r.workspace || "home") !== opts.selectedWsFilter) return false;
-    const isUnread = Boolean(opts.unreadRunIds[r.id]);
-    if (opts.drawerSubFilter === "active" && !isMobileRunActive(r, isUnread)) return false;
-    if (opts.drawerSubFilter === "waiting" && !isMobileRunWaiting(r, isUnread)) return false;
-    return true;
-  };
-  const visibleIds = new Set(opts.runs.filter(matchesDrawerFilters).map((r) => r.id));
-  const list = opts.runs.filter((r) => {
-    if (!matchesDrawerFilters(r)) return false;
-    if (!q && r.thread_kind === "side" && r.parent_run_id && visibleIds.has(r.parent_run_id)) {
-      return false;
-    }
-    if (!q) return true;
-    return (
-      Boolean(opts.ftsHits[r.id]) ||
-      (r.title || "").toLowerCase().includes(q) ||
-      (r.prompt || "").toLowerCase().includes(q) ||
-      (r.workspace || "").toLowerCase().includes(q)
-    );
-  });
-  return list.sort((a, b) => {
-    if (Boolean(a.pinned) !== Boolean(b.pinned)) return a.pinned ? -1 : 1;
-    if (opts.drawerSort === "created") return (b.created_at || 0) - (a.created_at || 0);
-    return (b.updated_at || 0) - (a.updated_at || 0);
-  });
 }
 
 export function computeNextWaitingRun(
@@ -335,7 +267,6 @@ export interface OverviewRowData {
   wsRuns: RunRecord[];
   wsPanes: WorkspacePaneItem[];
   runningCnt: number;
-  approvalCnt: number;
   warnCnt: number;
   failedCnt: number;
   finishedCount: number;
@@ -393,7 +324,6 @@ export function computeOverviewRows(opts: {
       : rawPanes;
     if (hasFilter && wsRuns.length === 0 && wsPanes.length === 0) continue;
     let runningCnt = 0;
-    let approvalCnt = 0;
     let warnCnt = 0;
     let failedCnt = 0;
     let finishedCount = 0;
@@ -402,12 +332,11 @@ export function computeOverviewRows(opts: {
       if (tone === "accent") runningCnt += 1;
       else if (tone === "warn") {
         warnCnt += 1;
-        approvalCnt += 1;
       } else if (tone === "err") {
         failedCnt += 1;
       } else if (tone === "ok") finishedCount += 1;
     }
-    rows.push({ ws, wsRuns, wsPanes, runningCnt, approvalCnt, warnCnt, failedCnt, finishedCount });
+    rows.push({ ws, wsRuns, wsPanes, runningCnt, warnCnt, failedCnt, finishedCount });
   }
   return rows;
 }

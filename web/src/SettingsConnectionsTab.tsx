@@ -30,8 +30,6 @@ import type {
   VcsToolsStatus,
 } from "./types";
 
-export { TRACKR_VAULT_MCP_PRESET };
-
 export interface SettingsConnectionsTabProps {
   providers: ProviderStatus[];
   defaultProvider: string;
@@ -53,13 +51,6 @@ export interface SettingsConnectionsTabProps {
 }
 
 export function SettingsConnectionsTab(props: SettingsConnectionsTabProps) {
-  const appSettings = () => props.appSettings;
-  const tools = () => props.tools;
-  const saveMsg = () => props.saveMsg;
-  const setSaveMsg = (msg: { ok: boolean; text: string } | null) => props.onSaveMsg(msg);
-  const notifyUser = (text: string, ok = true) => props.onNotify(text, ok);
-  const persistAppSettings = (patch: Partial<AppSettings>) => props.persistAppSettings(patch);
-
   const [saving, setSaving] = createSignal(false);
   const [confirmWipeIntegId, setConfirmWipeIntegId] = createSignal("");
   const [confirmDeleteConnId, setConfirmDeleteConnId] = createSignal("");
@@ -108,11 +99,7 @@ export function SettingsConnectionsTab(props: SettingsConnectionsTabProps) {
     return { systemClis: true, languages: true };
   })());
 
-  const isSectionCollapsed = (key: string) => {
-    // On focused tabs keep primary sections open; on Advanced allow collapsing groups
-    if (connFilter() !== "advanced") return false;
-    return Boolean(collapsedSections()[key]);
-  };
+  const isSectionCollapsed = (key: string) => Boolean(collapsedSections()[key]);
 
   const toggleConnSection = (key: string) => {
     setCollapsedSections((prev) => {
@@ -127,7 +114,7 @@ export function SettingsConnectionsTab(props: SettingsConnectionsTabProps) {
   const hiddenProviderSet = createMemo(
     () =>
       new Set(
-        (appSettings().hidden_providers || "")
+        (props.appSettings.hidden_providers || "")
           .split(",")
           .map((s) => s.trim())
           .filter(Boolean),
@@ -139,7 +126,7 @@ export function SettingsConnectionsTab(props: SettingsConnectionsTabProps) {
     if (next.has(providerId)) next.delete(providerId);
     else next.add(providerId);
     const csv = Array.from(next).join(",");
-    void persistAppSettings({ hidden_providers: csv });
+    void props.persistAppSettings({ hidden_providers: csv });
   };
 
   const [testingId, setTestingId] = createSignal("");
@@ -161,9 +148,9 @@ export function SettingsConnectionsTab(props: SettingsConnectionsTabProps) {
     try {
       await api.connectionSave(TRACKR_VAULT_MCP_PRESET);
       await loadConnections();
-      notifyUser("Connected Trackr Vault MCP (`trackr mcp`).");
+      props.onNotify("Connected Trackr Vault MCP (`trackr mcp`).");
     } catch (err) {
-      notifyUser(
+      props.onNotify(
         err instanceof Error ? err.message : "Failed connecting Trackr Vault MCP",
         false,
       );
@@ -259,7 +246,7 @@ export function SettingsConnectionsTab(props: SettingsConnectionsTabProps) {
         env_json: instEnvJson(),
         model: instModel().trim(),
       });
-      notifyUser(
+      props.onNotify(
         editingInstId()
           ? `Updated provider instance "${instName().trim()}".`
           : `Added provider instance "${instName().trim()}".`,
@@ -268,7 +255,7 @@ export function SettingsConnectionsTab(props: SettingsConnectionsTabProps) {
       setAddingInstance(false);
       await loadProviderInstances();
     } catch (err) {
-      notifyUser(err instanceof Error ? err.message : "Failed saving provider instance", false);
+      props.onNotify(err instanceof Error ? err.message : "Failed saving provider instance", false);
     } finally {
       setSaving(false);
     }
@@ -278,10 +265,10 @@ export function SettingsConnectionsTab(props: SettingsConnectionsTabProps) {
     setSaving(true);
     try {
       await api.providerInstancesDelete(id);
-      notifyUser(`Removed provider instance "${name}".`);
+      props.onNotify(`Removed provider instance "${name}".`);
       await loadProviderInstances();
     } catch (err) {
-      notifyUser(err instanceof Error ? err.message : "Failed removing provider instance", false);
+      props.onNotify(err instanceof Error ? err.message : "Failed removing provider instance", false);
     } finally {
       setSaving(false);
     }
@@ -308,9 +295,9 @@ export function SettingsConnectionsTab(props: SettingsConnectionsTabProps) {
         scope: "global",
       });
       await loadConnections();
-      notifyUser(`Adopted MCP server "${srv.name}" from ${srv.source}.`);
+      props.onNotify(`Adopted MCP server "${srv.name}" from ${srv.source}.`);
     } catch (err) {
-      notifyUser(err instanceof Error ? err.message : `Failed adopting ${srv.name}`, false);
+      props.onNotify(err instanceof Error ? err.message : `Failed adopting ${srv.name}`, false);
     } finally {
       setAdoptingMcpKey("");
     }
@@ -325,7 +312,7 @@ export function SettingsConnectionsTab(props: SettingsConnectionsTabProps) {
       setDiscoveredTools(res.tools);
       if (checkUpdates) {
         const avail = res.tools.filter((t) => t.update_available).length;
-        setSaveMsg({
+        props.onSaveMsg({
           ok: true,
           text:
             avail > 0
@@ -335,7 +322,7 @@ export function SettingsConnectionsTab(props: SettingsConnectionsTabProps) {
       }
     } catch (err) {
       if (checkUpdates) {
-        setSaveMsg({
+        props.onSaveMsg({
           ok: false,
           text: err instanceof Error ? err.message : "Update check failed",
         });
@@ -347,17 +334,17 @@ export function SettingsConnectionsTab(props: SettingsConnectionsTabProps) {
 
   const updateDiscoveredTool = async (id: string) => {
     setUpdatingToolId(id);
-    setSaveMsg(null);
+    props.onSaveMsg(null);
     try {
       const res = await api.discoveryUpdate(id);
-      setSaveMsg({
+      props.onSaveMsg({
         ok: res.ok,
         text: res.ok ? `Updated ${id} cleanly.` : res.error || `Failed updating ${id}`,
       });
       await loadDiscovery(false);
       await refreshProvidersList();
     } catch (err) {
-      setSaveMsg({
+      props.onSaveMsg({
         ok: false,
         text: err instanceof Error ? err.message : "Update failed",
       });
@@ -392,7 +379,7 @@ export function SettingsConnectionsTab(props: SettingsConnectionsTabProps) {
 
   const saveEditedProvider = async (id: string) => {
     setSaving(true);
-    setSaveMsg(null);
+    props.onSaveMsg(null);
     try {
       const res = await api.providerUpsert({
         id,
@@ -406,12 +393,12 @@ export function SettingsConnectionsTab(props: SettingsConnectionsTabProps) {
       if (res.ok) {
         setEditingProvId(null);
         props.onConfigReloaded(res.default_provider, res.providers);
-        setSaveMsg({ ok: true, text: `Updated ${epLabel().trim() || id} provider.` });
+        props.onSaveMsg({ ok: true, text: `Updated ${epLabel().trim() || id} provider.` });
       } else {
-        setSaveMsg({ ok: false, text: res.error || "Failed updating provider" });
+        props.onSaveMsg({ ok: false, text: res.error || "Failed updating provider" });
       }
     } catch (err) {
-      setSaveMsg({
+      props.onSaveMsg({
         ok: false,
         text: err instanceof Error ? err.message : "Failed updating provider",
       });
@@ -422,18 +409,18 @@ export function SettingsConnectionsTab(props: SettingsConnectionsTabProps) {
 
   const deleteBuiltinProvider = async (id: string, label: string) => {
     setSaving(true);
-    setSaveMsg(null);
+    props.onSaveMsg(null);
     try {
       const res = await api.providerDelete(id);
       if (res.ok) {
         if (editingProvId() === id) setEditingProvId(null);
         props.onConfigReloaded(res.default_provider, res.providers);
-        setSaveMsg({ ok: true, text: `Removed ${label} provider.` });
+        props.onSaveMsg({ ok: true, text: `Removed ${label} provider.` });
       } else {
-        setSaveMsg({ ok: false, text: res.error || "Failed removing provider" });
+        props.onSaveMsg({ ok: false, text: res.error || "Failed removing provider" });
       }
     } catch (err) {
-      setSaveMsg({
+      props.onSaveMsg({
         ok: false,
         text: err instanceof Error ? err.message : "Failed removing provider",
       });
@@ -500,7 +487,7 @@ export function SettingsConnectionsTab(props: SettingsConnectionsTabProps) {
   const submitConnection = async () => {
     if (!cName().trim()) return;
     setSaving(true);
-    setSaveMsg(null);
+    props.onSaveMsg(null);
     try {
       // New AI Providers save directly into duet.dcf so they get full adapter kinds, default selection & hot-reload
       if (cKind() === "provider" && !editingConnId()) {
@@ -519,13 +506,13 @@ export function SettingsConnectionsTab(props: SettingsConnectionsTabProps) {
           api_key_env: cApiKeyEnv().trim(),
         });
         if (!res.ok) {
-          setSaveMsg({ ok: false, text: res.error || "Failed saving provider" });
+          props.onSaveMsg({ ok: false, text: res.error || "Failed saving provider" });
           return;
         }
         resetConnForm();
         setAddingConn(false);
         props.onConfigReloaded(res.default_provider, res.providers);
-        setSaveMsg({ ok: true, text: "Provider added." });
+        props.onSaveMsg({ ok: true, text: "Provider added." });
         return;
       }
 
@@ -547,9 +534,9 @@ export function SettingsConnectionsTab(props: SettingsConnectionsTabProps) {
       setAddingConn(false);
       await loadConnections();
       if (cKind() === "provider") await refreshProvidersList();
-      setSaveMsg({ ok: true, text: wasEditing ? "Connection updated." : "Connection saved." });
+      props.onSaveMsg({ ok: true, text: wasEditing ? "Connection updated." : "Connection saved." });
     } catch (err) {
-      setSaveMsg({
+      props.onSaveMsg({
         ok: false,
         text: err instanceof Error ? err.message : "Failed saving connection",
       });
@@ -560,16 +547,16 @@ export function SettingsConnectionsTab(props: SettingsConnectionsTabProps) {
 
   const testConnection = async (id: string) => {
     setTestingId(id);
-    setSaveMsg(null);
+    props.onSaveMsg(null);
     try {
       const res = await api.connectionTest(id);
       await loadConnections();
-      setSaveMsg({
+      props.onSaveMsg({
         ok: res.ok,
         text: `${res.ok ? "Connected" : "Test failed"}: ${res.detail}`,
       });
     } catch (err) {
-      setSaveMsg({
+      props.onSaveMsg({
         ok: false,
         text: err instanceof Error ? err.message : "Connection test failed",
       });
@@ -633,12 +620,12 @@ export function SettingsConnectionsTab(props: SettingsConnectionsTabProps) {
       });
       if (res.ok) {
         props.onConfigReloaded(res.default_provider, res.providers);
-        setSaveMsg({ ok: true, text: `Added ${dt.name} as a provider.` });
+        props.onSaveMsg({ ok: true, text: `Added ${dt.name} as a provider.` });
       } else {
-        setSaveMsg({ ok: false, text: res.error || `Failed to add ${dt.name}` });
+        props.onSaveMsg({ ok: false, text: res.error || `Failed to add ${dt.name}` });
       }
     } catch (err) {
-      setSaveMsg({ ok: false, text: err instanceof Error ? err.message : "Failed to add provider" });
+      props.onSaveMsg({ ok: false, text: err instanceof Error ? err.message : "Failed to add provider" });
     } finally {
       setSaving(false);
     }
@@ -646,8 +633,8 @@ export function SettingsConnectionsTab(props: SettingsConnectionsTabProps) {
 
   const connCounts = createMemo(() => {
     const all = connections();
-    const s = appSettings();
-    const ghOn = Boolean(tools().gh_available || s.github_token?.trim() || s.github_repos?.trim());
+    const s = props.appSettings;
+    const ghOn = Boolean(props.tools.gh_available || s.github_token?.trim() || s.github_repos?.trim());
     const linOn = Boolean(s.linear_api_key?.trim());
     const glOn = Boolean(s.gitlab_token?.trim());
     const jrOn = Boolean(s.jira_url?.trim() && s.jira_token?.trim());
@@ -687,7 +674,7 @@ export function SettingsConnectionsTab(props: SettingsConnectionsTabProps) {
       closeIntegrationDrawer();
       return;
     }
-    const s = appSettings();
+    const s = props.appSettings;
     setConfirmWipeIntegId("");
     if (id === "github") {
       setIntegDraft({ github_token: s.github_token || "", github_repos: s.github_repos || "" });
@@ -720,9 +707,9 @@ export function SettingsConnectionsTab(props: SettingsConnectionsTabProps) {
     setIntegBusyId(id);
     setConfirmWipeIntegId("");
     try {
-      const ok = await persistAppSettings(patch);
+      const ok = await props.persistAppSettings(patch);
       if (!ok) {
-        setIntegStatus(id, false, saveMsg()?.text || "Save failed");
+        setIntegStatus(id, false, props.saveMsg?.text || "Save failed");
         return;
       }
       if (id === "webhook-trigger" && "webhook_trigger_secret" in patch) {
@@ -746,9 +733,9 @@ export function SettingsConnectionsTab(props: SettingsConnectionsTabProps) {
     setIntegBusyId(id);
     try {
       if (patch) {
-        const ok = await persistAppSettings(patch);
+        const ok = await props.persistAppSettings(patch);
         if (!ok) {
-          setIntegStatus(id, false, saveMsg()?.text || "Save failed");
+          setIntegStatus(id, false, props.saveMsg?.text || "Save failed");
           return;
         }
       }
@@ -772,9 +759,9 @@ export function SettingsConnectionsTab(props: SettingsConnectionsTabProps) {
     setIntegBusyId(id);
     try {
       if (patch) {
-        const ok = await persistAppSettings(patch);
+        const ok = await props.persistAppSettings(patch);
         if (!ok) {
-          setIntegStatus(id, false, saveMsg()?.text || "Save failed");
+          setIntegStatus(id, false, props.saveMsg?.text || "Save failed");
           return;
         }
       }
@@ -1156,13 +1143,13 @@ export function SettingsConnectionsTab(props: SettingsConnectionsTabProps) {
               <span>Import MCP…</span>
             </button>
           </Show>
-          <Show when={tools().tailscale_available}>
+          <Show when={props.tools.tailscale_available}>
             <span class="conn-net-flag ok" title="Tailscale mesh available">
               <span class="t-dot ok" />
               Tailscale
             </span>
           </Show>
-          <Show when={tools().ssh_available}>
+          <Show when={props.tools.ssh_available}>
             <span class="conn-net-flag" title="OpenSSH client detected">
               <span class="t-dot ok" />
               SSH
@@ -1535,7 +1522,7 @@ export function SettingsConnectionsTab(props: SettingsConnectionsTabProps) {
                                 if (conn().kind === "provider") await refreshProvidersList();
                               })
                               .catch((err) =>
-                                notifyUser(
+                                props.onNotify(
                                   err instanceof Error ? err.message : "Failed toggling connection",
                                   false,
                                 ),
@@ -1557,7 +1544,7 @@ export function SettingsConnectionsTab(props: SettingsConnectionsTabProps) {
                                 if (kind === "provider") await refreshProvidersList();
                               })
                               .catch((err) =>
-                                notifyUser(
+                                props.onNotify(
                                   err instanceof Error ? err.message : "Failed deleting connection",
                                   false,
                                 ),
@@ -2356,9 +2343,9 @@ export function SettingsConnectionsTab(props: SettingsConnectionsTabProps) {
         >
           {/* GitHub */}
           {(() => {
-            const s = () => appSettings();
+            const s = () => props.appSettings;
             const hasApi = () => Boolean(s().github_token?.trim() || s().github_repos?.trim());
-            const isOn = () => Boolean(tools().gh_available || hasApi());
+            const isOn = () => Boolean(props.tools.gh_available || hasApi());
             const repoCount = () =>
               (s().github_repos || "")
                 .split(/[,\n]/)
@@ -2366,9 +2353,9 @@ export function SettingsConnectionsTab(props: SettingsConnectionsTabProps) {
                 .filter(Boolean).length;
             const meta = () => {
               if (repoCount() > 0) {
-                return `${repoCount()} API repo(s)${tools().gh_available ? " + local gh CLI" : ""}`;
+                return `${repoCount()} API repo(s)${props.tools.gh_available ? " + local gh CLI" : ""}`;
               }
-              return tools().gh_available ? "Local git repos via gh CLI" : "Not connected";
+              return props.tools.gh_available ? "Local git repos via gh CLI" : "Not connected";
             };
             const buildPatch = () => ({
               github_token: integDraft().github_token || "",
@@ -2414,7 +2401,7 @@ export function SettingsConnectionsTab(props: SettingsConnectionsTabProps) {
 
           {/* Linear */}
           {(() => {
-            const s = () => appSettings();
+            const s = () => props.appSettings;
             const isOn = () => Boolean(s().linear_api_key?.trim());
             const meta = () =>
               isOn()
@@ -2466,7 +2453,7 @@ export function SettingsConnectionsTab(props: SettingsConnectionsTabProps) {
 
           {/* GitLab */}
           {(() => {
-            const s = () => appSettings();
+            const s = () => props.appSettings;
             const isOn = () => Boolean(s().gitlab_token?.trim());
             const host = () => (s().gitlab_url || "https://gitlab.com").replace(/^https?:\/\//, "");
             const buildPatch = () => ({
@@ -2512,7 +2499,7 @@ export function SettingsConnectionsTab(props: SettingsConnectionsTabProps) {
 
           {/* Jira */}
           {(() => {
-            const s = () => appSettings();
+            const s = () => props.appSettings;
             const isOn = () => Boolean(s().jira_url?.trim() && s().jira_token?.trim());
             const host = () => (s().jira_url || "").replace(/^https?:\/\//, "");
             const buildPatch = () => ({
@@ -2571,7 +2558,7 @@ export function SettingsConnectionsTab(props: SettingsConnectionsTabProps) {
         >
           {/* Telegram */}
           {(() => {
-            const s = () => appSettings();
+            const s = () => props.appSettings;
             const isOn = () => Boolean(s().telegram_bot_token?.trim());
             const meta = () =>
               isOn()
@@ -2622,7 +2609,7 @@ export function SettingsConnectionsTab(props: SettingsConnectionsTabProps) {
 
           {/* Discord (2-Way Bot + Outbound Webhook) */}
           {(() => {
-            const s = () => appSettings();
+            const s = () => props.appSettings;
             const botOn = () => Boolean(s().discord_bot_token?.trim() && s().discord_channel_id?.trim());
             const whOn = () => Boolean(s().discord_webhook_url?.trim());
             const isOn = () => botOn() || whOn();
@@ -2683,7 +2670,7 @@ export function SettingsConnectionsTab(props: SettingsConnectionsTabProps) {
 
           {/* Inbound Autonomous Webhook Triggers */}
           {(() => {
-            const s = () => appSettings();
+            const s = () => props.appSettings;
             const triggerUrl = () => {
               const origin =
                 typeof window !== "undefined" ? window.location.origin : "http://127.0.0.1:4321";

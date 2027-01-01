@@ -538,33 +538,20 @@ export function PrReviewView({
     setEditingMeta(true);
   };
 
-  const confirmApproveReview = () => {
-    if (isBusy) return;
-    const reqCtx = contextKeyRef.current;
-    Alert.alert(
-      "Approve Pull Request?",
-      `Submit an approval review for PR #${prNumber} ("${title}") on GitHub?`,
-      [
-        { text: "Cancel", style: "cancel" },
-        {
-          text: "Approve",
-          onPress: () => {
-            if (!mountedRef.current || contextKeyRef.current !== reqCtx) return;
-            void submitReview("APPROVE");
-          },
-        },
-      ],
-    );
-  };
-
-  const confirmRemovePrItem = (heading: string, detail: string, onConfirm: () => void) => {
+  const confirmGuardedAction = (
+    heading: string,
+    detail: string,
+    confirmLabel: string,
+    onConfirm: () => void,
+    destructive = true,
+  ) => {
     if (isBusy) return;
     const reqCtx = contextKeyRef.current;
     Alert.alert(heading, detail, [
       { text: "Cancel", style: "cancel" },
       {
-        text: "Remove",
-        style: "destructive",
+        text: confirmLabel,
+        style: destructive ? "destructive" : undefined,
         onPress: () => {
           if (!mountedRef.current || contextKeyRef.current !== reqCtx) return;
           onConfirm();
@@ -573,25 +560,25 @@ export function PrReviewView({
     ]);
   };
 
-  const confirmClosePr = () => {
-    if (isBusy) return;
-    const reqCtx = contextKeyRef.current;
-    Alert.alert(
+  const confirmApproveReview = () =>
+    confirmGuardedAction(
+      "Approve Pull Request?",
+      `Submit an approval review for PR #${prNumber} ("${title}") on GitHub?`,
+      "Approve",
+      () => void submitReview("APPROVE"),
+      false,
+    );
+
+  const confirmRemovePrItem = (heading: string, detail: string, onConfirm: () => void) =>
+    confirmGuardedAction(heading, detail, "Remove", onConfirm);
+
+  const confirmClosePr = () =>
+    confirmGuardedAction(
       "Close Pull Request?",
       `Close PR #${prNumber} ("${title}") without merging? You can reopen it later if needed.`,
-      [
-        { text: "Cancel", style: "cancel" },
-        {
-          text: "Close PR",
-          style: "destructive",
-          onPress: () => {
-            if (!mountedRef.current || contextKeyRef.current !== reqCtx) return;
-            void handleMutate("close");
-          },
-        },
-      ],
+      "Close PR",
+      () => void handleMutate("close"),
     );
-  };
 
   const handleCheckoutWorktree = async () => {
     if (busyAction) return;

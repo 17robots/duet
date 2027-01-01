@@ -2,13 +2,11 @@ import { describe, expect, test } from "bun:test";
 import {
   buildDrawerWorkspaceShelves,
   computeBucketCounts,
-  computeDrawerScopeCounts,
   computeNextWaitingRun,
   computeOverviewRows,
   computeOverviewStateCounts,
   computeRunStatusTone,
   filterBucketRuns,
-  filterDrawerRuns,
   formatAgo,
   formatRunStatusLabel,
   isRunSettled,
@@ -50,7 +48,7 @@ describe("mobile runFilters", () => {
     expect(computeRunStatusTone(mkRun({ status: "completed" }))).toBe("ok");
   });
 
-  test("filterDrawerRuns & computeBucketCounts agree on settled_at and scope counts", () => {
+  test("computeBucketCounts agrees on settled_at and scope counts", () => {
     const runs = [
       mkRun({ id: "r-run", status: "running", updated_at: 5000 }),
       mkRun({ id: "r-wait", status: "waiting_input", updated_at: 4000 }),
@@ -65,34 +63,6 @@ describe("mobile runFilters", () => {
     expect(counts.snoozed).toBe(1);
     expect(counts.activeScopeCount).toBe(3);
     expect(counts.waitingScopeCount).toBe(2);
-
-    const activeList = filterDrawerRuns({
-      runs,
-      vaultRuns: [],
-      threadBucket: "active",
-      selectedWsFilter: null,
-      drawerSubFilter: "all",
-      drawerSort: "updated",
-      unreadRunIds: unread,
-      searchQuery: "",
-      ftsHits: {},
-      now: 10000,
-    });
-    expect(activeList.map((r) => r.id)).toEqual(["r-run", "r-wait", "r-unread"]);
-
-    const waitingList = filterDrawerRuns({
-      runs,
-      vaultRuns: [],
-      threadBucket: "active",
-      selectedWsFilter: null,
-      drawerSubFilter: "waiting",
-      drawerSort: "updated",
-      unreadRunIds: unread,
-      searchQuery: "",
-      ftsHits: {},
-      now: 10000,
-    });
-    expect(waitingList.map((r) => r.id)).toEqual(["r-wait", "r-unread"]);
   });
 
   test("Overview state counts & rows respect unreadRunIds and waiting filter", () => {
@@ -127,86 +97,6 @@ describe("mobile runFilters", () => {
     expect(wrap.next?.id).toBe("w1");
   });
 
-  test("computeDrawerScopeCounts respects selectedWsFilter and active threadBucket", () => {
-    const now = 10_000;
-    const runs = [
-      mkRun({ id: "a-run", workspace: "duet", status: "running" }),
-      mkRun({ id: "a-wait", workspace: "duet", status: "waiting_input" }),
-      mkRun({ id: "b-wait", workspace: "home", status: "waiting_approval" }),
-      mkRun({ id: "b-done", workspace: "home", status: "completed" }),
-      mkRun({ id: "s-woke", workspace: "duet", status: "completed", woke_from_snooze: true, settled_at: 9000, archived: false }),
-      mkRun({ id: "sn-1", workspace: "duet", status: "waiting_input", snoozed_until: now + 60_000 }),
-      mkRun({ id: "sub-1", workspace: "duet", status: "running", thread_kind: "subagent" }),
-    ];
-    const unread = { "b-done": true };
-
-    // Active bucket, all workspaces: a-run (active), a-wait (active+waiting), b-wait (active+waiting), b-done unread (active+waiting)
-    expect(
-      computeDrawerScopeCounts({
-        runs,
-        threadBucket: "active",
-        selectedWsFilter: null,
-        unreadRunIds: unread,
-        now,
-      }),
-    ).toEqual({ activeScopeCount: 4, waitingScopeCount: 3 });
-
-    // Active bucket, filtered to "duet": a-run + a-wait
-    expect(
-      computeDrawerScopeCounts({
-        runs,
-        threadBucket: "active",
-        selectedWsFilter: "duet",
-        unreadRunIds: unread,
-        now,
-      }),
-    ).toEqual({ activeScopeCount: 2, waitingScopeCount: 1 });
-
-    // Active bucket, filtered to "home": b-wait + b-done (unread)
-    expect(
-      computeDrawerScopeCounts({
-        runs,
-        threadBucket: "active",
-        selectedWsFilter: "home",
-        unreadRunIds: unread,
-        now,
-      }),
-    ).toEqual({ activeScopeCount: 2, waitingScopeCount: 2 });
-
-    // Settled bucket (archived: false, settled_at > 0)
-    expect(
-      computeDrawerScopeCounts({
-        runs,
-        threadBucket: "settled",
-        selectedWsFilter: "duet",
-        unreadRunIds: unread,
-        now,
-      }),
-    ).toEqual({ activeScopeCount: 1, waitingScopeCount: 1 });
-
-    // Snoozed bucket
-    expect(
-      computeDrawerScopeCounts({
-        runs,
-        threadBucket: "snoozed",
-        selectedWsFilter: "duet",
-        unreadRunIds: unread,
-        now,
-      }),
-    ).toEqual({ activeScopeCount: 1, waitingScopeCount: 1 });
-
-    // Vault bucket always 0
-    expect(
-      computeDrawerScopeCounts({
-        runs,
-        threadBucket: "vault",
-        selectedWsFilter: null,
-        unreadRunIds: unread,
-        now,
-      }),
-    ).toEqual({ activeScopeCount: 0, waitingScopeCount: 0 });
-  });
-
   test("computeOverviewRows separates warnCnt, failedCnt, and runningCnt via computeRunStatusTone", () => {
     const rWarn = mkRun({ id: "r1", workspace: "duet", status: "waiting_input" });
     const rLimit = mkRun({ id: "r2", workspace: "duet", status: "rate_limited" });
@@ -224,7 +114,6 @@ describe("mobile runFilters", () => {
     expect(rows).toHaveLength(1);
     expect(rows[0].warnCnt).toBe(2);
     expect(rows[0].failedCnt).toBe(1);
-    expect(rows[0].approvalCnt).toBe(2);
     expect(rows[0].runningCnt).toBe(1);
     expect(rows[0].finishedCount).toBe(1);
   });

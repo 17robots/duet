@@ -40,7 +40,7 @@ import { ComputerUseScreen } from "./ComputerUseScreen";
 import { ConnectScreen } from "./ConnectScreen";
 import { ControlsModal, type ControlsTab } from "./ControlsModal";
 import { DeviceScreen } from "./DeviceScreen";
-import { DiffScreen, type DiffScreenHandle } from "./DiffScreen";
+import { DiffScreen } from "./DiffScreen";
 import { FilesScreen, type FilesScreenHandle } from "./FilesScreen";
 import { GuestShareModal } from "./GuestShareModal";
 import {
@@ -91,7 +91,7 @@ import {
   parseQueuedListJson,
   type QueuedFollowUpItem,
 } from "./composerState";
-import { applyBatchToDetail, pruneDetailsMap } from "./streamPatch";
+import { applyBatchToDetail, pruneDetailsMap } from "@duet/core/stream";
 import {
   classifyMobileRunState,
   isRunActiveOnStage,
@@ -1192,7 +1192,6 @@ function DuetMobileInner() {
   const syncGenRef = useRef(0);
   const issuesGenRef = useRef(0);
   const syncInFlightRef = useRef(false);
-  const inFlightHostKeyRef = useRef("");
   const consecutivePollFailuresRef = useRef(0);
   const syncPendingOptsRef = useRef<{
     host: PairedHost;
@@ -1882,7 +1881,6 @@ function DuetMobileInner() {
       }
 
       syncInFlightRef.current = true;
-      inFlightHostKeyRef.current = reqHostKey;
       const gen = ++syncGenRef.current;
       const reqStartedAt = Date.now();
 
@@ -1986,7 +1984,6 @@ function DuetMobileInner() {
         }
       } finally {
         syncInFlightRef.current = false;
-        inFlightHostKeyRef.current = "";
         const nextOpts = syncPendingOptsRef.current;
         const waiters = syncPendingWaitersRef.current;
         syncPendingOptsRef.current = null;
@@ -4518,8 +4515,6 @@ function DuetMobileInner() {
     return null;
   }, [openRunId, raceGroups, raceScorecards, raceVerifying, raceAdoptingId]);
 
-  const diffScreenRef = useRef<DiffScreenHandle | null>(null);
-
   const requestCloseActiveTool = useCallback(
     (paneToClose?: WorkspacePaneItem | null) => {
       const doClose = () => {
@@ -5001,7 +4996,6 @@ function DuetMobileInner() {
             )}
             {activeTool === "diff" && (
               <DiffScreen
-                ref={diffScreenRef}
                 key={`${activeHost.id}-${activePane?.id || "diff"}`}
                 host={activeHost}
                 workspaces={workspaces}
@@ -5152,7 +5146,6 @@ function DuetMobileInner() {
               <MobileBottomDock
                 visible={true}
                 hideOnKeyboard
-                surface="tool"
                 bottomInset={insets.bottom}
                 activeWorkspace={activeStripWs}
                 tabBadgeText={
@@ -5167,7 +5160,6 @@ function DuetMobileInner() {
                   (c) => isRunLiveStatus(c.status) || c.status === "rate_limited",
                 )}
                 waitingCount={waitingTriage.waiting.length}
-                hasRun={false}
                 canGlide={wsColumns.length + activeWsPanes.length >= 2}
                 prevTabLabel={toolAdjTabs.prevLabel}
                 nextTabLabel={toolAdjTabs.nextLabel}
@@ -5175,10 +5167,7 @@ function DuetMobileInner() {
                 onDockDragX={updateStageDragX}
                 onDockDragCancel={snapStageBackX}
                 onOpenTabSwitcher={openTabSwitcher}
-                canPingPong={canPingPong}
-                onPingPongLast={pingPongLastTarget}
                 onOpenOverview={() => openOverviewAnimated(0)}
-                onJumpNextWaiting={jumpNextWaiting}
                 onGoHome={goHome}
                 onToggleHomeViewMode={toggleHomeViewMode}
                 onQuickTerminal={() => setToolClearingJump("terminal")}
@@ -5244,7 +5233,6 @@ function DuetMobileInner() {
             visible={true}
             hideOnKeyboard
             scrollCollapsed={boardDockHidden}
-            surface="board"
             bottomInset={insets.bottom}
             activeWorkspace={activeStripWs}
             tabBadgeText={
@@ -5259,14 +5247,10 @@ function DuetMobileInner() {
               (c) => isRunLiveStatus(c.status) || c.status === "rate_limited",
             )}
             waitingCount={waitingTriage.waiting.length}
-            hasRun={false}
             canGlide={false}
             onRevealDock={() => setBoardDockHidden(false)}
             onOpenTabSwitcher={openTabSwitcher}
-            canPingPong={canPingPong}
-            onPingPongLast={pingPongLastTarget}
             onOpenOverview={() => openOverviewAnimated(0)}
-            onJumpNextWaiting={jumpNextWaiting}
             onGoHome={goHome}
             onToggleHomeViewMode={toggleHomeViewMode}
             onQuickTerminal={() => setToolClearingJump("terminal")}
@@ -5323,7 +5307,6 @@ function DuetMobileInner() {
           waitingCount={waitingTriage.waiting.length}
           homeViewMode={homeViewMode}
           showTopTabStrip={showTopTabStrip}
-          canPingPong={canPingPong}
           unreadRunIds={unreadRunIds}
           quickActionsRef={threadQuickActionsRef}
         />
@@ -5687,12 +5670,9 @@ function DuetMobileInner() {
         openRunId={openRunId}
         activeTool={activeTool}
         workspaces={workspaces}
-        selectedWsFilter={selectedWsFilter}
         unreadRunIds={unreadRunIds}
         workspacePanesByWs={workspacePanesByWs}
         activePaneId={activePaneId}
-        issues={issues}
-        defaultProvider={defaultProvider}
         nowTick={nowTick}
         refreshing={refreshing}
         homeViewMode={homeViewMode}
@@ -5785,6 +5765,7 @@ function DuetMobileInner() {
         <SafeAreaView style={[styles.safe, { backgroundColor: theme.bg }]} edges={["top", "bottom"]}>
           <ControlsModal
             key={activeHost.id}
+            visible={controlsOpen}
             host={activeHost}
             connected={connected}
             workspace={activeWsForTools || "home"}
@@ -6039,11 +6020,6 @@ const styles = StyleSheet.create({
     flex: 1,
     fontSize: 13,
     fontWeight: "600",
-  },
-  paneStepper: {
-    flexDirection: "row",
-    alignItems: "center",
-    gap: 4,
   },
   paneMiniBtn: {
     width: 28,

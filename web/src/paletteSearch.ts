@@ -148,12 +148,6 @@ function scoreTokenMatchLower(target: string, token: string): number {
   return best;
 }
 
-export function scoreTokenMatch(rawTarget: string, token: string): number {
-  const target = rawTarget.toLowerCase();
-  if (!target || !token) return 0;
-  return scoreTokenMatchLower(target, token);
-}
-
 function scorePaletteItemParsed(
   item: SearchablePaletteItem,
   q: string,

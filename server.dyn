@@ -229,7 +229,7 @@ fn api_providers(response: *http.Response, request: *const http.Request, app: *S
 
 fn api_config_get(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
   region {
-    raw := read_text_capped(app.eng.config_path, 256 * KiB) catch {
+    raw := fs.read_text_bounded(app.eng.config_path, 256 * KiB) catch {
       try send_api_error(response, 500, "failed to read config file")
       return
     }
@@ -271,9 +271,7 @@ fn api_config_save(response: *http.Response, request: *const http.Request, app: 
     cfg_mutate_gate_enter(app.eng)
     defer cfg_mutate_gate_leave(app.eng)
     fs.make_directory_mode(".duet", 0o700) catch {
-      fs.make_directory_mode(".duet", 0o700) catch {
-        fs.make_directory_all(".duet") catch {}
-      }
+      fs.make_directory_all(".duet") catch {}
     }
     now := time.monotonic_ns()
     tmp_path := strings.format(".duet/config-validate-{}.dcf", now)
@@ -347,9 +345,7 @@ fn api_config_save(response: *http.Response, request: *const http.Request, app: 
 fn apply_config_mutation(eng: *Engine, next_cfg: *const DuetConfig) ProviderMutationResponse in region {
   source := serialize_duet_config(next_cfg)
   fs.make_directory_mode(".duet", 0o700) catch {
-    fs.make_directory_mode(".duet", 0o700) catch {
-      fs.make_directory_all(".duet") catch {}
-    }
+    fs.make_directory_all(".duet") catch {}
   }
   now := time.monotonic_ns()
   tmp_path := strings.format(".duet/config-mut-{}.dcf", now)
@@ -2378,7 +2374,7 @@ fn api_connect_public_url(response: *http.Response, request: *const http.Request
       try send_json_parse_error(response, err, "invalid JSON")
       return
     }
-    set_kv_setting_db(app.eng, "connect_public_url", trim_trailing_slash(strings.trim(req.public_url)))
+    set_setting_raw(app.eng, "connect_public_url", trim_trailing_slash(strings.trim(req.public_url)))
     res := build_connect_status(app.eng, app.port, app.bind_all)
     try send_json_value<ConnectStatusResponse>(response, 200, res)
   }
@@ -2520,7 +2516,7 @@ fn api_run_html_render(response: *http.Response, request: *const http.Request, a
         })
         return
       }
-      html_src = read_text_capped(req.path, 2 * MiB) catch {
+      html_src = fs.read_text_bounded(req.path, 2 * MiB) catch {
         try send_json_value<HtmlRenderResponse>(response, 400, .{
           ok: false,
           error: strings.format("Could not read HTML file: {}", req.path),
@@ -2972,7 +2968,7 @@ fn api_permissions_audit_get(response: *http.Response, _request: *const http.Req
     state_dir := duet_state_dir()
     audit_path := strings.format("{}/approval-audit.jsonl", state_dir)
     audit_gate_enter()
-    raw := read_text_capped(audit_path, 256 * KiB) catch ""
+    raw := fs.read_text_bounded(audit_path, 256 * KiB) catch ""
     audit_gate_leave()
     // Circular tail ring so entries past line 220 are never truncated or lost.
     const RingCap: usize = 180
@@ -3024,7 +3020,7 @@ fn api_permissions_audit_get(response: *http.Response, _request: *const http.Req
       if rid.len == 0 || !is_safe_relay_id(rid, 128) { continue }
       region scratch {
         fpath := strings.format("{}/{}", al_dir, de.name)
-        fraw := read_text_capped(fpath, 16 * KiB) catch ""
+        fraw := fs.read_text_bounded(fpath, 16 * KiB) catch ""
         t_buf: [24]str
         t_cnt: usize = 0
         tp: usize = 0
@@ -3084,7 +3080,7 @@ fn api_permissions_audit_post(response: *http.Response, request: *const http.Req
     }
     audit_gate_enter()
     defer audit_gate_leave()
-    prev := read_text_capped(audit_path, 256 * KiB) catch ""
+    prev := fs.read_text_bounded(audit_path, 256 * KiB) catch ""
     // Keep last 180 lines using a circular tail ring so recent entries are never dropped
     const KeepCap: usize = 180
     ring: [KeepCap]str
@@ -4723,13 +4719,13 @@ fn cleanup_serve_pid_files(owns_db: bool, db_pid_path: str, is_default_db: bool,
   if !owns_db || self_pid.len == 0 { return }
   region {
     if db_pid_path.len > 0 {
-      cur := strings.trim(read_text_capped(db_pid_path, 64) catch "")
+      cur := strings.trim(fs.read_text_bounded(db_pid_path, 64) catch "")
       if cur == self_pid {
         fs.remove(db_pid_path) catch {}
       }
     }
     if is_default_db {
-      cur_legacy := strings.trim(read_text_capped(".duet/serve.pid", 64) catch "")
+      cur_legacy := strings.trim(fs.read_text_bounded(".duet/serve.pid", 64) catch "")
       if cur_legacy == self_pid {
         fs.remove(".duet/serve.pid") catch {}
       }
@@ -4766,7 +4762,6 @@ fn run_http_server(eng: *Engine, port: u16) !io.IoErr {
       app.ui_session_len = copy_fixed(app.ui_session_token[..], ui_tok)
     }
     app.conn_lock = sync.mutex()
-    init_pair_rate_limiter()
     g_audit_lock = sync.mutex()
     g_audit_cond = sync.condition()
 

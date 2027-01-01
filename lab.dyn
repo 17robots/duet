@@ -220,12 +220,6 @@ fn run_lab_sandboxed_cmd(
   }
 }
 
-fn remove_dir_recursive(dir: str, depth: usize) {
-  _ = depth
-  if dir.len == 0 { return }
-  fs.remove_tree_in(dir) catch {}
-}
-
 fn cleanup_lab_files(dir: str, file1: str, file2: str) {
   if file1.len > 0 {
     fs.remove(file1) catch {}
@@ -234,7 +228,7 @@ fn cleanup_lab_files(dir: str, file1: str, file2: str) {
     fs.remove(file2) catch {}
   }
   if dir.len > 0 {
-    remove_dir_recursive(dir, 0)
+    fs.remove_tree_in(dir) catch {}
   }
 }
 

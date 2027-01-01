@@ -182,11 +182,6 @@ export function peekCachedPr(key: string): PrInspectResponse | null {
   return prCache.get(key)?.data ?? null;
 }
 
-export function primePrCache(key: string, data: PrInspectResponse) {
-  setPrCacheEntry(key, { data, fetchedAt: Date.now() });
-  setPrCacheTick((v) => v + 1);
-}
-
 export async function fetchPrInspectCached(
   ref: PrReference,
   dir: string,

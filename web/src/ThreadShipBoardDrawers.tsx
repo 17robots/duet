@@ -1,7 +1,7 @@
 import { For, Show, createEffect, createSignal } from "solid-js";
 import { api } from "./api";
 import { IconGitPr } from "./icons";
-import { attachModalFocusTrap } from "./modalFocus";
+import { attachDrawerFocusAndEscape } from "./modalFocus";
 import { InlinePrCard, openInExternalBrowser, parsePrUrl, prCacheKey, type PrReference } from "./PrCard";
 import type { BoardNoteRecord, VcsShipStatusResponse } from "./types";
 
@@ -62,29 +62,13 @@ export function ThreadBoardDrawer(props: {
 
   createEffect(
     () => true,
-    () => {
-      const cleanupTrap = attachModalFocusTrap(drawerRef);
-      const onKey = (e: KeyboardEvent) => {
-        if (e.key === "Escape") {
-          e.preventDefault();
-          e.stopPropagation();
-          props.onClose();
-        }
-      };
-      window.addEventListener("keydown", onKey, true);
-      return () => {
-        window.removeEventListener("keydown", onKey, true);
-        cleanupTrap();
-      };
-    },
+    () => attachDrawerFocusAndEscape(drawerRef, () => props.onClose()),
   );
 
   const loadBoardOnly = async (rid: string) => {
-    try {
-      const notes = await fetchCachedBoardNotes(rid, true).catch(() => [] as BoardNoteRecord[]);
-      if (props.runId !== rid) return;
-      props.onNotesChange(notes);
-    } catch {}
+    const notes = await fetchCachedBoardNotes(rid, true).catch(() => [] as BoardNoteRecord[]);
+    if (props.runId !== rid) return;
+    props.onNotesChange(notes);
   };
 
   createEffect(
@@ -257,21 +241,7 @@ export function ThreadShipDrawer(props: {
 
   createEffect(
     () => true,
-    () => {
-      const cleanupTrap = attachModalFocusTrap(drawerRef);
-      const onKey = (e: KeyboardEvent) => {
-        if (e.key === "Escape") {
-          e.preventDefault();
-          e.stopPropagation();
-          props.onClose();
-        }
-      };
-      window.addEventListener("keydown", onKey, true);
-      return () => {
-        window.removeEventListener("keydown", onKey, true);
-        cleanupTrap();
-      };
-    },
+    () => attachDrawerFocusAndEscape(drawerRef, () => props.onClose()),
   );
 
   const refreshShipStatus = async () => {

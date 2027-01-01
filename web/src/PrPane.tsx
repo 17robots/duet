@@ -1,6 +1,6 @@
 import { Show, createMemo, createSignal } from "solid-js";
 import { IconGitPr } from "./icons";
-import { WIDTH_LABELS } from "./paneWidths";
+import { PaneHeaderActions } from "./PaneHeaderActions";
 import {
   type PrReference,
   fetchPrInspectCached,
@@ -112,69 +112,23 @@ export function PrPane(props: PrPaneProps) {
           >
             Open ↗
           </button>
-          <Show when={!props.overviewMode}>
-            <button
-              type="button"
-              class="icon-btn"
-              title={props.zenFocused ? "Return to strip (Alt+F)" : "Focus pane (Alt+F)"}
-              onClick={(e) => {
-                e.stopPropagation();
-                props.onToggleZenFocus();
-              }}
-            >
-              {props.zenFocused ? "⤡" : "⤢"}
-            </button>
-          </Show>
-          <Show when={!props.zenFocused && !props.overviewMode}>
-            <button
-              type="button"
-              class="icon-btn width-btn"
-              title="Cycle column width (Alt+R)"
-              onClick={(e) => {
-                e.stopPropagation();
-                props.onCycleWidth();
-              }}
-            >
-              {WIDTH_LABELS[props.columnWidth]}
-            </button>
-            <Show when={props.isStacked}>
-              <button
-                type="button"
-                class="icon-btn"
-                title="Expel pane (Alt+E)"
-                onClick={(e) => {
-                  e.stopPropagation();
-                  props.onExpel();
-                }}
-              >
-                ↗
-              </button>
-            </Show>
-            <Show when={props.canConsumeRight}>
-              <button
-                type="button"
-                class="icon-btn"
-                title="Stack right column (Alt+C)"
-                onClick={(e) => {
-                  e.stopPropagation();
-                  props.onConsumeRight();
-                }}
-              >
-                ⊞
-              </button>
-            </Show>
-          </Show>
-          <button
-            type="button"
-            class="icon-btn"
-            title="Close PR window (Alt+W)"
-            onClick={(e) => {
-              e.stopPropagation();
-              props.onClosePane();
-            }}
-          >
-            ×
-          </button>
+          <PaneHeaderActions
+            zenFocused={props.zenFocused}
+            overviewMode={props.overviewMode}
+            columnWidth={props.columnWidth}
+            isStacked={props.isStacked}
+            canConsumeRight={props.canConsumeRight}
+            closeTitle="Close PR window (Alt+W)"
+            closeAlwaysVisible
+            widthBtnClass="icon-btn width-btn"
+            consumeIcon="⊞"
+            allowConsumeWhenStacked
+            onToggleZenFocus={props.onToggleZenFocus}
+            onCycleWidth={props.onCycleWidth}
+            onExpel={props.onExpel}
+            onConsumeRight={props.onConsumeRight}
+            onClose={props.onClosePane}
+          />
         </div>
       </header>
 

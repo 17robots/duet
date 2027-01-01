@@ -578,90 +578,42 @@ export function DiagnosticsPanel(props: DiagnosticsPanelProps) {
                 ? "Running VACUUM…"
                 : t("diag.vacuum", "Reclaim DB Space (VACUUM)")}
             </button>
-            <Show
-              when={pendingCleanup() === "worktrees"}
-              fallback={
-                <button
-                  type="button"
-                  class="mini-btn"
-                  disabled={storageBusy() !== ""}
-                  onClick={() => setPendingCleanup("worktrees")}
-                >
-                  {storageBusy() === "worktrees" ? "Cleaning…" : "Clean Unused Worktrees"}
-                </button>
-              }
-            >
-              <span style="display:inline-flex;gap:4px;align-items:center;">
-                <button
-                  type="button"
-                  class="mini-btn"
-                  style="background:var(--err);color:#fff;border-color:transparent;font-weight:600;"
-                  disabled={storageBusy() !== ""}
-                  onClick={() => void handleCleanup("worktrees", "Unused Worktrees", 7)}
-                >
-                  Confirm clean worktrees?
-                </button>
-                <button type="button" class="mini-btn" onClick={() => setPendingCleanup(null)}>
-                  Cancel
-                </button>
-              </span>
-            </Show>
-            <Show
-              when={pendingCleanup() === "browser"}
-              fallback={
-                <button
-                  type="button"
-                  class="mini-btn"
-                  disabled={storageBusy() !== ""}
-                  onClick={() => setPendingCleanup("browser")}
-                >
-                  {storageBusy() === "browser" ? "Clearing…" : "Clear Browser Cache"}
-                </button>
-              }
-            >
-              <span style="display:inline-flex;gap:4px;align-items:center;">
-                <button
-                  type="button"
-                  class="mini-btn"
-                  style="background:var(--err);color:#fff;border-color:transparent;font-weight:600;"
-                  disabled={storageBusy() !== ""}
-                  onClick={() => void handleCleanup("browser", "Browser Cache", 0)}
-                >
-                  Confirm clear cache?
-                </button>
-                <button type="button" class="mini-btn" onClick={() => setPendingCleanup(null)}>
-                  Cancel
-                </button>
-              </span>
-            </Show>
-            <Show
-              when={pendingCleanup() === "logs"}
-              fallback={
-                <button
-                  type="button"
-                  class="mini-btn"
-                  disabled={storageBusy() !== ""}
-                  onClick={() => setPendingCleanup("logs")}
-                >
-                  {storageBusy() === "logs" ? "Trimming…" : "Trim Logs"}
-                </button>
-              }
-            >
-              <span style="display:inline-flex;gap:4px;align-items:center;">
-                <button
-                  type="button"
-                  class="mini-btn"
-                  style="background:var(--err);color:#fff;border-color:transparent;font-weight:600;"
-                  disabled={storageBusy() !== ""}
-                  onClick={() => void handleCleanup("logs", "Audit Logs", 7)}
-                >
-                  Confirm trim logs?
-                </button>
-                <button type="button" class="mini-btn" onClick={() => setPendingCleanup(null)}>
-                  Cancel
-                </button>
-              </span>
-            </Show>
+            {(
+              [
+                { id: "worktrees" as const, label: "Clean Unused Worktrees", busy: "Cleaning…", confirm: "Confirm clean worktrees?", desc: "Unused Worktrees", days: 7 },
+                { id: "browser" as const, label: "Clear Browser Cache", busy: "Clearing…", confirm: "Confirm clear cache?", desc: "Browser Cache", days: 0 },
+                { id: "logs" as const, label: "Trim Logs", busy: "Trimming…", confirm: "Confirm trim logs?", desc: "Audit Logs", days: 7 },
+              ] as const
+            ).map((act) => (
+              <Show
+                when={pendingCleanup() === act.id}
+                fallback={
+                  <button
+                    type="button"
+                    class="mini-btn"
+                    disabled={storageBusy() !== ""}
+                    onClick={() => setPendingCleanup(act.id)}
+                  >
+                    {storageBusy() === act.id ? act.busy : act.label}
+                  </button>
+                }
+              >
+                <span style="display:inline-flex;gap:4px;align-items:center;">
+                  <button
+                    type="button"
+                    class="mini-btn"
+                    style="background:var(--err);color:#fff;border-color:transparent;font-weight:600;"
+                    disabled={storageBusy() !== ""}
+                    onClick={() => void handleCleanup(act.id, act.desc, act.days)}
+                  >
+                    {act.confirm}
+                  </button>
+                  <button type="button" class="mini-btn" onClick={() => setPendingCleanup(null)}>
+                    Cancel
+                  </button>
+                </span>
+              </Show>
+            ))}
           </div>
 
           <Show when={storageMsg()}>

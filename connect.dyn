@@ -49,9 +49,6 @@ nocopy struct PairRateLimitState {
 
 g_pair_rl: sync.Locked<PairRateLimitState>
 
-fn init_pair_rate_limiter() {
-}
-
 fn pair_rl_key(peer_ip: str) str {
   k := strings.trim(peer_ip)
   if k.len == 0 { return "unknown" }
@@ -250,7 +247,7 @@ struct ConnectNetworkInfo {
 }
 
 fn read_hostname() str in region {
-  raw: str = read_text_capped("/etc/hostname", 256) catch ""
+  raw: str = fs.read_text_bounded("/etc/hostname", 256) catch ""
   trimmed := strings.trim(raw)
   if trimmed.len > 0 { return trimmed }
   return "duet-host"
@@ -707,7 +704,7 @@ fn toggle_tailscale_serve(
       ts_https = strings.format("https://{}", net_info.tailscale_dns)
     }
     if cur_pub.len > 0 && ((ts_https.len > 0 && cur_pub == ts_https) || strings.contains(cur_pub, ".ts.net")) {
-      set_kv_setting_db(eng, "connect_public_url", "")
+      set_setting_raw(eng, "connect_public_url", "")
     }
     return .{
       ok: cap.exit.code == 0,
@@ -746,7 +743,7 @@ fn toggle_tailscale_serve(
   https_url: str = ""
   if net_info.tailscale_dns.len > 0 {
     https_url = strings.format("https://{}", net_info.tailscale_dns)
-    set_kv_setting_db(eng, "connect_public_url", https_url)
+    set_setting_raw(eng, "connect_public_url", https_url)
   }
   return .{
     ok: true,

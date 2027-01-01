@@ -38,7 +38,6 @@ import { MONO_FONT, useTheme, type ThemePalette } from "./theme";
 import { shouldAutoExpandChildren } from "./mobileNavHelpers";
 import {
   classifyMobileRunState,
-  type IssueSummary,
   type MobileRunState,
   type RunRecord,
   type WorkspacePaneItem,
@@ -193,12 +192,9 @@ export interface NavigationDrawerProps {
   openRunId: string | null;
   activeTool: ToolId | null;
   workspaces: string[];
-  selectedWsFilter: string | null;
   unreadRunIds: Record<string, boolean>;
   workspacePanesByWs: Record<string, WorkspacePaneItem[]>;
   activePaneId: string | null;
-  issues: IssueSummary[];
-  defaultProvider: string;
   nowTick: number;
   refreshing: boolean;
   homeViewMode?: "strip" | "board";
@@ -2147,10 +2143,6 @@ const styles = StyleSheet.create({
   },
   wsModePillTxt: {
     fontSize: 10.5,
-    fontWeight: "700",
-  },
-  wsSweepTxt: {
-    fontSize: 12.5,
     fontWeight: "700",
   },
   wsAddTxt: {

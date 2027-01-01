@@ -5,7 +5,7 @@ import {
   type PromptSnippet,
 } from "@duet/core/snippets";
 
-export { normalizeSnippetName, type PromptSnippet } from "@duet/core/snippets";
+export { type PromptSnippet } from "@duet/core/snippets";
 
 export function loadPromptSnippets(): PromptSnippet[] {
   try {

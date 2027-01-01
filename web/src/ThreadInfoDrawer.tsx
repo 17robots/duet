@@ -1,7 +1,7 @@
 import { For, Show, createEffect, createMemo, createSignal } from "solid-js";
 import { IconBranch, IconGitPr, IconSparkles } from "./icons";
 import { cleanPromptText } from "./MentionMenu";
-import { attachModalFocusTrap } from "./modalFocus";
+import { attachDrawerFocusAndEscape } from "./modalFocus";
 import {
   type PrReference,
   fetchPrInspectCached,
@@ -114,21 +114,7 @@ export function ThreadInfoDrawer(props: ThreadInfoDrawerProps) {
   // Escape closes the Thread Info drawer & trap keyboard focus while open
   createEffect(
     () => true,
-    () => {
-      const cleanupTrap = attachModalFocusTrap(drawerRef);
-      const onKey = (e: KeyboardEvent) => {
-        if (e.key === "Escape") {
-          e.preventDefault();
-          e.stopPropagation();
-          props.onClose();
-        }
-      };
-      window.addEventListener("keydown", onKey, true);
-      return () => {
-        window.removeEventListener("keydown", onKey, true);
-        cleanupTrap();
-      };
-    },
+    () => attachDrawerFocusAndEscape(drawerRef, () => props.onClose()),
   );
 
   // Warm PR cache quietly for any PRs visible in Thread Info

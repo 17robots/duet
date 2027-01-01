@@ -1,14 +1,11 @@
 import { For, Show, createEffect, createMemo, createSignal, onCleanup } from "solid-js";
 import { api } from "./api";
-import { WIDTH_LABELS } from "./paneWidths";
+import { PaneHeaderActions } from "./PaneHeaderActions";
 import type { ColumnWidthPreset, DeviceInfo } from "./types";
 
 interface GestureFeedback {
-  kind: "tap" | "swipe";
   xPct: number;
   yPct: number;
-  x2Pct?: number;
-  y2Pct?: number;
 }
 
 export interface DevicePaneProps {
@@ -256,19 +253,13 @@ export function DevicePane(props: DevicePaneProps) {
 
     const dist = Math.hypot(end.clientX - start.clientX, end.clientY - start.clientY);
     if (dist < 12) {
-      showGesture({ kind: "tap", xPct: start.xPct, yPct: start.yPct });
+      showGesture({ xPct: start.xPct, yPct: start.yPct });
       void runDeviceAction(
         { action: "tap", x: start.devX, y: start.devY },
         `Tap (${start.devX}, ${start.devY})`,
       );
     } else {
-      showGesture({
-        kind: "swipe",
-        xPct: start.xPct,
-        yPct: start.yPct,
-        x2Pct: end.xPct,
-        y2Pct: end.yPct,
-      });
+      showGesture({ xPct: start.xPct, yPct: start.yPct });
       void runDeviceAction(
         {
           action: "swipe",
@@ -431,69 +422,20 @@ export function DevicePane(props: DevicePaneProps) {
                 ⧉ Float
               </button>
             </Show>
-            <Show when={props.onToggleZenFocus}>
-              <button
-                type="button"
-                class={`icon-btn ${props.zenFocused ? "active" : ""}`}
-                title="Focus device hub"
-                onClick={(e) => {
-                  e.stopPropagation();
-                  props.onToggleZenFocus?.();
-                }}
-              >
-                {props.zenFocused ? "⤡" : "⤢"}
-              </button>
-            </Show>
-            <Show when={!props.zenFocused && props.onCycleWidth && props.columnWidth}>
-              <button
-                type="button"
-                class="icon-btn"
-                title="Cycle column width"
-                onClick={(e) => {
-                  e.stopPropagation();
-                  props.onCycleWidth?.();
-                }}
-              >
-                {WIDTH_LABELS[props.columnWidth!]}
-              </button>
-            </Show>
-            <Show when={!props.zenFocused && props.isStacked && props.onExpel}>
-              <button
-                type="button"
-                class="icon-btn"
-                title="Expel pane"
-                onClick={(e) => {
-                  e.stopPropagation();
-                  props.onExpel?.();
-                }}
-              >
-                ↗
-              </button>
-            </Show>
-            <Show when={!props.zenFocused && !props.isStacked && props.canConsumeRight && props.onConsumeRight}>
-              <button
-                type="button"
-                class="icon-btn"
-                title="Stack right column"
-                onClick={(e) => {
-                  e.stopPropagation();
-                  props.onConsumeRight?.();
-                }}
-              >
-                ⇳
-              </button>
-            </Show>
-            <button
-              type="button"
-              class="icon-btn"
-              title="Close device hub"
-              onClick={(e) => {
-                e.stopPropagation();
-                props.onClose();
-              }}
-            >
-              ×
-            </button>
+            <PaneHeaderActions
+              zenFocused={props.zenFocused}
+              columnWidth={props.columnWidth}
+              isStacked={props.isStacked}
+              canConsumeRight={props.canConsumeRight}
+              focusTitle="Focus device hub"
+              closeTitle="Close device hub"
+              closeAlwaysVisible
+              onToggleZenFocus={props.onToggleZenFocus}
+              onCycleWidth={props.onCycleWidth}
+              onExpel={props.onExpel}
+              onConsumeRight={props.onConsumeRight}
+              onClose={props.onClose}
+            />
           </div>
         </Show>
       </header>

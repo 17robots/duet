@@ -105,7 +105,6 @@ export function TerminalScreen({
       : workspaces[0] || "home",
   );
   const [term, setTerm] = useState<TerminalInfo | null>(null);
-  const [termWs, setTermWs] = useState<string>("");
   const [outputLines, setOutputLines] = useState<AnsiTermLine[]>([]);
   const [cmdInput, setCmdInput] = useState("");
   const [starting, setStarting] = useState(false);
@@ -139,8 +138,6 @@ export function TerminalScreen({
   const allTermsRef = useRef<TerminalInfo[]>([]);
   allTermsRef.current = allTerms;
   const lastResizeRef = useRef<{ id: string; cols: number; rows: number } | null>(null);
-  const termWsRef = useRef("");
-  termWsRef.current = termWs;
   const exitedRef = useRef(false);
   exitedRef.current = exited;
   const selectedWsRef = useRef(selectedWs);
@@ -157,6 +154,8 @@ export function TerminalScreen({
   onTerminalReadyRef.current = onTerminalReady;
   const onTerminalClosedRef = useRef(onTerminalClosed);
   onTerminalClosedRef.current = onTerminalClosed;
+  const themeErrRef = useRef(theme.err);
+  themeErrRef.current = theme.err;
 
   useEffect(() => {
     mountedRef.current = true;
@@ -321,7 +320,7 @@ export function TerminalScreen({
                 spans: [
                   {
                     text: exitMsg,
-                    fg: code !== 0 ? theme.err : undefined,
+                    fg: code !== 0 ? themeErrRef.current : undefined,
                     dim: code === 0,
                     bold: code !== 0,
                   },
@@ -343,13 +342,12 @@ export function TerminalScreen({
         },
       });
     },
-    [host, allocLineId, flushPendingChunks, scheduleScrollBottom, theme.err],
+    [host, allocLineId, flushPendingChunks, scheduleScrollBottom],
   );
 
   const attachTerminal = useCallback(
-    (info: TerminalInfo, wsName: string) => {
+    (info: TerminalInfo) => {
       setTerm(info);
-      setTermWs(wsName);
       setExited(Boolean(info.exited));
       setExitCode(null);
       setErrMsg("");
@@ -413,12 +411,11 @@ export function TerminalScreen({
         }
         lastResizeRef.current = { id: info.id, cols, rows };
         setAllTerms((prev) => [info, ...prev.filter((t) => t.id !== info.id)]);
-        attachTerminal(info, targetWs);
+        attachTerminal(info);
         onTerminalReadyRef.current?.(info);
       } catch (err) {
         if (!mountedRef.current || startSeqRef.current !== seq) return;
         setTerm(null);
-        setTermWs("");
         setStreamState("idle");
         setErrMsg(`Failed starting shell: ${err instanceof Error ? err.message : "error"}`);
       } finally {
@@ -442,7 +439,6 @@ export function TerminalScreen({
       setSelectedWs(targetWs);
     }
     setTerm(null);
-    setTermWs("");
     parserRef.current = createAnsiParserState();
     pinnedToBottomRef.current = true;
     setShowJumpBottom(false);
@@ -478,7 +474,7 @@ export function TerminalScreen({
               : Object.entries(workspaceDirsRef.current).find(([, dir]) => dir === match.cwd)?.[0] ||
                 (match.cwd === "." ? "home" : targetWs);
             setSelectedWs(matchedWs);
-            attachTerminal(match, matchedWs);
+            attachTerminal(match);
             onTerminalReadyRef.current?.(match);
             return;
           }
@@ -592,16 +588,12 @@ export function TerminalScreen({
     setActionsOpen(false);
     setAllTerms(remaining);
     if (nextTerm) {
-      const matchedWs =
-        workspaces.find((w) => workspaceDirsRef.current[w] && workspaceDirsRef.current[w] === nextTerm.cwd) ||
-        selectedWsRef.current;
-      attachTerminal(nextTerm, matchedWs);
+      attachTerminal(nextTerm);
       onTerminalReadyRef.current?.(nextTerm);
     } else {
       lastCursorRef.current = { termId: "", cursor: 0 };
       parserRef.current = createAnsiParserState();
       setTerm(null);
-      setTermWs("");
       setOutputLines([]);
       setExited(false);
       setExitCode(null);
@@ -892,10 +884,7 @@ export function TerminalScreen({
                   onPress={() => {
                     if (active) return;
                     void Haptics.selectionAsync();
-                    const matchedWs =
-                      workspaces.find((w) => workspaceDirs[w] && workspaceDirs[w] === t.cwd) ||
-                      selectedWs;
-                    attachTerminal(t, matchedWs);
+                    attachTerminal(t);
                     onTerminalReadyRef.current?.(t);
                   }}
                   style={[

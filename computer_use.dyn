@@ -229,7 +229,7 @@ fn cu_append_log(
     out[i + 1] = existing[i]
   }
   encoded := json.marshal<[]ComputerActionLog>(out) catch { return }
-  set_kv_setting_db(eng, "computer.log", encoded)
+  set_setting_raw(eng, "computer.log", encoded)
 }
 
 fn cu_list_niri_outputs() []ComputerOutputInfo in region {
@@ -345,13 +345,13 @@ fn computer_get_status(eng: *Engine) ComputerStatusResponse in region {
 
 fn computer_set_safety(eng: *Engine, req: *const ComputerSafetyRequest) ComputerStatusResponse in region {
   if req.safety_mode == "observe" || req.safety_mode == "confirm" || req.safety_mode == "auto" {
-    set_kv_setting_db(eng, "computer.safety_mode", req.safety_mode)
+    set_setting_raw(eng, "computer.safety_mode", req.safety_mode)
   }
   if req.halted {
-    set_kv_setting_db(eng, "computer.halted", "1")
+    set_setting_raw(eng, "computer.halted", "1")
     cu_append_log(eng, "halt", "emergency_stop", true, "Emergency Stop engaged — all desktop actions blocked", "")
   } else {
-    set_kv_setting_db(eng, "computer.halted", "0")
+    set_setting_raw(eng, "computer.halted", "0")
   }
   return computer_get_status(eng)
 }
@@ -618,37 +618,13 @@ fn computer_execute_action(eng: *Engine, req: *const ComputerActionRequest) Comp
         if exe.len == 0 {
           err_msg = strings.format("Application binary '{}' not found on PATH", toks[0])
         } else if niri.len > 0 {
-          argv: [12]str
-          argc: usize = 0
-          argv[argc] = niri
-          argc += 1
-          argv[argc] = "msg"
-          argc += 1
-          argv[argc] = "action"
-          argc += 1
-          argv[argc] = "spawn"
-          argc += 1
-          argv[argc] = "--"
-          argc += 1
-          argv[argc] = exe
-          argc += 1
-          for i in 1..tcnt {
-            argv[argc] = toks[i]
-            argc += 1
-          }
-          cap := run_lab_cmd(niri, argv[..argc], ".") catch (.{})
+          argv: [6]str = [niri, "msg", "action", "spawn", "--", exe]
+          cap := run_lab_cmd(niri, argv[..], ".") catch (.{})
           ok = cap.exit.code == 0
           if ok { detail = strings.format("Launched {}", toks[0]) } else { err_msg = "Failed launching app" }
         } else {
-          argv: [8]str
-          argc: usize = 0
-          argv[argc] = exe
-          argc += 1
-          for i in 1..tcnt {
-            argv[argc] = toks[i]
-            argc += 1
-          }
-          spawn_detached_no_zombie(exe, argv[..argc]) catch {
+          argv: [1]str = [exe]
+          spawn_detached_no_zombie(exe, argv[..]) catch {
             err_msg = "Failed launching app"
           }
           if err_msg.len == 0 {
@@ -730,10 +706,7 @@ fn computer_execute_action(eng: *Engine, req: *const ComputerActionRequest) Comp
     xs := strings.format("{}", req.x)
     ys := strings.format("{}", req.y)
     if ydo.len > 0 {
-      mv: [6]str = [ydo, "mousemove", "--absolute", "-x", xs, "-y"]
-      // ydotool mousemove --absolute -x X -y Y
       mv_full: [7]str = [ydo, "mousemove", "--absolute", "-x", xs, "-y", ys]
-      _ = mv
       cap_m := run_lab_cmd(ydo, mv_full[..], ".") catch (.{})
       ok = cap_m.exit.code == 0
       if ok && act != "move" {

@@ -1,4 +1,3 @@
-import * as Clipboard from "expo-clipboard";
 import * as Haptics from "expo-haptics";
 import React, { forwardRef, useCallback, useEffect, useImperativeHandle, useMemo, useRef, useState } from "react";
 import {
@@ -22,6 +21,7 @@ import { useBackHandler } from "./backHandlerStack";
 import { HORIZONTAL_SWIPE_LOCK_PROPS, lockHorizontalSwipe, MarkdownView } from "./MarkdownView";
 import { MONO_FONT, useTheme } from "./theme";
 import type { FileReadResponse, FileSearchHit, FileTreeEntry, PairedHost } from "./types";
+import { useCopyFeedback } from "./ui";
 
 interface FilesScreenProps {
   host: PairedHost;
@@ -87,7 +87,7 @@ export const FilesScreen = forwardRef<FilesScreenHandle, FilesScreenProps>(funct
   const [loadingFile, setLoadingFile] = useState(false);
   const [treeErr, setTreeErr] = useState("");
   const [fileErr, setFileErr] = useState("");
-  const [copied, setCopied] = useState(false);
+  const { copied, copy } = useCopyFeedback("light");
   const [browseMode, setBrowseMode] = useState<"files" | "search">("files");
   const [contentQuery, setContentQuery] = useState("");
   const [searchHits, setSearchHits] = useState<FileSearchHit[]>([]);
@@ -108,16 +108,11 @@ export const FilesScreen = forwardRef<FilesScreenHandle, FilesScreenProps>(funct
   const opBusyRef = useRef(false);
   const selectedPathRef = useRef<string | null>(selectedPath);
   selectedPathRef.current = selectedPath;
-  const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   useEffect(() => {
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
-      if (copyTimerRef.current) {
-        clearTimeout(copyTimerRef.current);
-        copyTimerRef.current = null;
-      }
     };
   }, []);
 
@@ -213,17 +208,7 @@ export const FilesScreen = forwardRef<FilesScreenHandle, FilesScreenProps>(funct
     return Math.max(winWidth, Math.min(2600, 64 + Math.ceil(maxCols * 7.6) + 24));
   }, [lines, winWidth]);
 
-  const handleCopy = async () => {
-    if (!fileData?.content) return;
-    await Clipboard.setStringAsync(fileData.content);
-    void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
-    setCopied(true);
-    if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
-    copyTimerRef.current = setTimeout(() => {
-      copyTimerRef.current = null;
-      if (mountedRef.current) setCopied(false);
-    }, 1400);
-  };
+  const handleCopy = () => copy(fileData?.content ?? "");
 
   const searchSeqRef = useRef(0);
 

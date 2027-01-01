@@ -1,25 +1,3 @@
-/* Non-inheriting CSS @property declarations prevent WebKitGTK full-subtree restyles during resize/scroll */
-@property --col-width {
-  syntax: "<length-percentage>";
-  inherits: false;
-  initial-value: 100%;
-}
-@property --sidebar-width {
-  syntax: "<length>";
-  inherits: false;
-  initial-value: 260px;
-}
-@property --duet-split-pos {
-  syntax: "<length-percentage>";
-  inherits: false;
-  initial-value: 50%;
-}
-@property --duet-scroll-progress {
-  syntax: "<number>";
-  inherits: false;
-  initial-value: 0;
-}
-
 :root {
   --canvas: #09090b;
   --surface: #0f1012;
@@ -30,8 +8,6 @@
   --border-strong: rgba(255, 255, 255, 0.14);
   --scrollbar-thumb: rgba(255, 255, 255, 0.24);
   --scrollbar-thumb-hover: rgba(255, 255, 255, 0.42);
-  --duet-contrast-target: #ffffff;
-  --duet-contrast-boost: 0%;
   --focus-ring: rgba(147, 197, 253, 0.34);
   --focus-border: rgba(125, 211, 252, 0.32);
   --accent-soft: rgba(125, 211, 252, 0.1);
@@ -92,7 +68,6 @@
 :root[data-theme="sepia"] {
   --scrollbar-thumb: rgba(15, 23, 42, 0.24);
   --scrollbar-thumb-hover: rgba(15, 23, 42, 0.42);
-  --duet-contrast-target: #000000;
 }
 
 /* Inline composer spell-check suggestion bar */

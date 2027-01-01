@@ -26,9 +26,6 @@ const MaxRelayLocalRespBytes: usize = 2 * MiB
 
 g_tmp_seq: atomic.AtomicU64
 
-fn init_relay_globals() {
-}
-
 fn has_crlf_or_nul(s: str) bool {
   for i in 0..s.len {
     c := s[i]
@@ -75,35 +72,6 @@ fn write_private_bytes(path: str, data: []const u8) bool {
   return true
 }
 
-fn curl_config_escape(s: str) str in region {
-  b := strings.make_builder(s.len + 8)
-  for i in 0..s.len {
-    c := s[i]
-    if c == '\r' || c == '\n' || c == 0 { continue }
-    if c == '\\' || c == '"' {
-      strings.push_byte(&b, '\\')
-    }
-    strings.push_byte(&b, c)
-  }
-  return strings.text(&b)
-}
-
-fn write_curl_headers_config(path: str, headers: []const str) bool {
-  region sec(label: "relay.curl_headers", limit: 64 * KiB, zero_on_exit: true) {
-    b := strings.make_builder(256)
-    for h in headers {
-      if h.len == 0 { continue }
-      strings.push(&b, `header = "`)
-      strings.push(&b, curl_config_escape(h))
-      strings.push(&b, "\"\n")
-    }
-    return write_private_text(path, strings.text(&b))
-  }
-}
-
-// ============================================================
-// BASE64 ENCODER (complements decode_base64 in files.dyn)
-// ============================================================
 fn encode_base64(src: str) str in region {
   if src.len == 0 { return "" }
   alpha := "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
@@ -130,9 +98,6 @@ fn encode_base64(src: str) str in region {
   return strings.from_bytes(buf[..di])
 }
 
-// ============================================================
-// OUTBOUND TUNNEL CLIENT (runs inside `duet serve`)
-// ============================================================
 nocopy struct RelayRuntime {
   connected: bool,
   last_ping_at: i64,
@@ -178,7 +143,7 @@ fn ensure_relay_machine_id(eng: *Engine) str in region {
   if prefix.len == 0 { prefix = "duet" }
   // Use 64 bits of crypto randomness (16 hex chars) to prevent unauthenticated machine_id enumeration.
   id := strings.format("{}-{}", prefix, generate_random_hex(8))
-  set_kv_setting_db(eng, "relay_machine_id", id)
+  set_setting_raw(eng, "relay_machine_id", id)
   return id
 }
 
@@ -237,18 +202,18 @@ fn save_relay_config(eng: *Engine, req: *const RelayConfigRequest) RelayStatusRe
   clean_name := strings.trim(req.machine_name)
   clean_secret := strings.trim(req.secret)
   if req.enabled {
-    set_kv_setting_db(eng, "relay_enabled", "1")
+    set_setting_raw(eng, "relay_enabled", "1")
   } else {
-    set_kv_setting_db(eng, "relay_enabled", "0")
+    set_setting_raw(eng, "relay_enabled", "0")
     relay_rt_set_state(false, "")
   }
-  set_kv_setting_db(eng, "relay_url", clean_url)
+  set_setting_raw(eng, "relay_url", clean_url)
   if clean_name.len > 0 {
-    set_kv_setting_db(eng, "relay_machine_name", clean_name)
+    set_setting_raw(eng, "relay_machine_name", clean_name)
   }
   // Only overwrite secret if caller passed a non-empty value (preserves existing secret on toggle)
   if clean_secret.len > 0 {
-    set_kv_setting_db(eng, "relay_secret", clean_secret)
+    set_setting_raw(eng, "relay_secret", clean_secret)
   }
   return load_relay_status(eng)
 }
@@ -389,14 +354,6 @@ fn relay_exec_local_request(
       body_b64: encode_base64(`{"error":"local duet request timed out or failed"}`),
     }
   }
-  if resp.body.len > MaxRelayLocalRespBytes {
-    return .{
-      req_id: poll.req_id,
-      status: 413,
-      content_type: "application/json",
-      body_b64: encode_base64(`{"error":"local response exceeds relay 2 MiB limit"}`),
-    }
-  }
   ct := http.client_header(&resp, "Content-Type") catch ""
   if ct.len == 0 { ct = "application/json" }
   return .{
@@ -520,6 +477,16 @@ fn relay_exec_worker_entry(args: *RelayExecWorkerArgs) {
   }
 }
 
+fn relay_reset_backoff(err_msg: str, mtok_len: *usize, last_reg_ms: *i64, backoff_secs: *i64) i64 {
+  relay_rt_set_state(false, err_msg)
+  mtok_len.* = 0
+  last_reg_ms.* = 0
+  wait_s := backoff_secs.*
+  if backoff_secs.* < 30 { backoff_secs.* *= 2 }
+  if backoff_secs.* > 30 { backoff_secs.* = 30 }
+  return wait_s
+}
+
 fn relay_tunnel_entry(args: *RelayTunnelArgs) {
   eng := args.eng
   local_port := args.local_port
@@ -630,36 +597,21 @@ fn relay_tunnel_entry(args: *RelayTunnelArgs) {
               reg_http: http.ClientResponse
               for {
                 reg_http = relay_post_idempotent_pooled(&reg_pool, &reg_pool_warm, reg_url, reg_hdrs[..rhc], #cast([]const u8, reg_body)) catch {
-                  relay_rt_set_state(false, "Cannot reach relay server")
                   reg_ok = false
-                  mtok_len = 0
-                  last_reg_ms = 0
-                  sleep_secs = backoff_secs
-                  if backoff_secs < 30 { backoff_secs *= 2 }
-                  if backoff_secs > 30 { backoff_secs = 30 }
+                  sleep_secs = relay_reset_backoff("Cannot reach relay server", &mtok_len, &last_reg_ms, &backoff_secs)
                   break
                 }
                 break
               }
               if reg_ok {
                 if reg_http.status < 200 || reg_http.status >= 300 {
-                  relay_rt_set_state(false, "Relay registration rejected (check secret/URL)")
                   reg_ok = false
-                  mtok_len = 0
-                  last_reg_ms = 0
-                  sleep_secs = backoff_secs
-                  if backoff_secs < 30 { backoff_secs *= 2 }
-                  if backoff_secs > 30 { backoff_secs = 30 }
+                  sleep_secs = relay_reset_backoff("Relay registration rejected (check secret/URL)", &mtok_len, &last_reg_ms, &backoff_secs)
                 } else {
                   reg_resp := json.unmarshal_bytes<RelayRegisterResponse>(reg_http.body) catch .{}
                   if !reg_resp.ok || reg_resp.machine_token.len == 0 {
-                    relay_rt_set_state(false, "Invalid relay registration response")
                     reg_ok = false
-                    mtok_len = 0
-                    last_reg_ms = 0
-                    sleep_secs = backoff_secs
-                    if backoff_secs < 30 { backoff_secs *= 2 }
-                    if backoff_secs > 30 { backoff_secs = 30 }
+                    sleep_secs = relay_reset_backoff("Invalid relay registration response", &mtok_len, &last_reg_ms, &backoff_secs)
                   } else {
                     mtok_len = copy_fixed(mtok_buf[..], reg_resp.machine_token)
                     last_reg_ms = unix_ms()
@@ -686,25 +638,15 @@ fn relay_tunnel_entry(args: *RelayTunnelArgs) {
               poll_http: http.ClientResponse
               for {
                 poll_http = http.client_fetch(&poll_pool, poll_url, "GET", poll_hdrs[..phc], "", 0) catch {
-                  relay_rt_set_state(false, "Relay poll connection dropped")
                   poll_ok = false
-                  mtok_len = 0
-                  last_reg_ms = 0
-                  sleep_secs = backoff_secs
-                  if backoff_secs < 30 { backoff_secs *= 2 }
-                  if backoff_secs > 30 { backoff_secs = 30 }
+                  sleep_secs = relay_reset_backoff("Relay poll connection dropped", &mtok_len, &last_reg_ms, &backoff_secs)
                   break
                 }
                 break
               }
               if poll_ok {
                 if poll_http.status < 200 || poll_http.status >= 300 {
-                  relay_rt_set_state(false, "Relay poll rejected or failed")
-                  mtok_len = 0
-                  last_reg_ms = 0
-                  sleep_secs = backoff_secs
-                  if backoff_secs < 30 { backoff_secs *= 2 }
-                  if backoff_secs > 30 { backoff_secs = 30 }
+                  sleep_secs = relay_reset_backoff("Relay poll rejected or failed", &mtok_len, &last_reg_ms, &backoff_secs)
                 } else {
                   backoff_secs = 2
                   relay_rt_set_state(true, "")
@@ -766,9 +708,6 @@ fn start_relay_tunnel(eng: *Engine, local_port: u16) in region {
   }
 }
 
-// ============================================================
-// STANDALONE DUET ONLINE RELAY SERVER (`duet relay`)
-// ============================================================
 const MaxRelayConnWorkers: usize = 256
 
 struct RelayMachineSlot {
@@ -1892,7 +1831,6 @@ fn run_relay_server(host: str, port: u16, secret: str, web_dir: str) !io.IoErr i
     console.eprintln("duet relay: missing relay secret — pass --secret TOKEN or set DUET_RELAY_SECRET")
     fail .InvalidInput
   }
-  init_relay_globals()
   asset_storage := #alloc_many(http.Asset, MaxStaticAssets)
   assets := http.Assets{}
   has_assets := false

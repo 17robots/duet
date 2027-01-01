@@ -1658,7 +1658,7 @@ fn test_eng_persist_config_atomic() {
   region {
     fs.make_directory_all(".duet") catch {}
     tmp_cfg := strings.format(".duet/test-persist-cfg-{}.dcf", time.monotonic_ns())
-    orig_src := read_text_capped("duet.dcf", 256 * KiB) catch ""
+    orig_src := fs.read_text_bounded("duet.dcf", 256 * KiB) catch ""
     testing.expect(orig_src.len > 0, "duet.dcf should be readable")
     fs.write_text(tmp_cfg, orig_src) catch {
       testing.expect(false, "failed writing temp test config")
@@ -1679,7 +1679,7 @@ fn test_eng_persist_config_atomic() {
       testing.expect(false, "eng_persist_config should succeed")
       return
     }
-    disk_src := read_text_capped(tmp_cfg, 256 * KiB) catch ""
+    disk_src := fs.read_text_bounded(tmp_cfg, 256 * KiB) catch ""
     testing.expect(strings.contains(disk_src, "// persisted-test"), "eng_persist_config should atomically write disk file")
     testing.expect(eng_default_provider(eng) == "mock", "eng_persist_config should update in-memory config")
   }
@@ -2237,7 +2237,6 @@ fn test_security_and_static_pipeline_hardening() {
     testing.expect(!write_res.ok, "write_project_file must block duet.dcf")
 
     // 2. S7: per-IP pairing rate limit (one attacker IP must not lock out other IPs) & URL-encoded deep_link
-    init_pair_rate_limiter()
     attacker_ip := "198.51.100.77"
     innocent_ip := "198.51.100.88"
     for _ in 0..10 {
@@ -3182,7 +3181,7 @@ fn test_backend_hardening_and_regressions() {
     // 1. gpi_resolve_new_target_path & gpi_safe_file_op_target
     tmp_root := strings.format("/tmp/duet-test-fops-{}", time.monotonic_ns())
     fs.make_directory_all(tmp_root) catch {}
-    defer { remove_dir_recursive(tmp_root, 0) }
+    defer { fs.remove_tree_in(tmp_root) catch {} }
     canon_root := canonical_path(tmp_root)
     testing.expect(canon_root.len > 0, "tmp_root must canonicalize")
 
@@ -4218,7 +4217,7 @@ fn test_codebase_audit_fixes() {
       testing.expect(false, "failed to create temp test dir")
       return
     }
-    defer remove_dir_recursive(tmp_dir, 0)
+    defer { fs.remove_tree_in(tmp_dir) catch {} }
 
     sec_path := strings.format("{}/secret.bin", tmp_dir)
     testing.expect(write_private_text(sec_path, "first-secret"), "initial write_private_text must succeed")
@@ -4336,7 +4335,7 @@ fn test_second_pass_security_and_regression_fixes() {
       testing.expect(false, "failed to create temp test dir")
       return
     }
-    defer remove_dir_recursive(tmp_dir, 0)
+    defer { fs.remove_tree_in(tmp_dir) catch {} }
     real_file := strings.format("{}/real.txt", tmp_dir)
     fs.write_text(real_file, "keep") catch {}
     ln_bin := process.find_executable("ln") catch ""
@@ -4402,7 +4401,7 @@ fn test_preview92_root_and_hook_paths() {
       testing.expect(false, "failed to create temp test dir")
       return
     }
-    defer remove_dir_recursive(tmp_dir, 0)
+    defer { fs.remove_tree_in(tmp_dir) catch {} }
     fs.write_text(strings.format("{}/hello.txt", tmp_dir), "hello preview92") catch {}
     res := read_project_file(tmp_dir, "hello.txt") catch {
       testing.expect(false, "read_project_file failed on normal file")
@@ -4453,11 +4452,11 @@ fn test_preview92_root_and_hook_paths() {
       testing.expect(fs.exists(hook_path), "claude-hook-settings.json must exist on disk")
     }
 
-    // 4. load_repo_duet_config rejects symlinked .duet.dcf via fs.Root, and remove_dir_recursive never follows dir symlinks
+    // 4. load_repo_duet_config rejects symlinked .duet.dcf via fs.Root, and fs.remove_tree_in never follows dir symlinks
     if ln_bin.len > 0 {
       outside_dir := strings.format("/tmp/duet-outside-test-{}", generate_random_hex(6))
       fs.make_directory_all(outside_dir) catch {}
-      defer remove_dir_recursive(outside_dir, 0)
+      defer { fs.remove_tree_in(outside_dir) catch {} }
       outside_cfg := strings.format("{}/evil.dcf", outside_dir)
       outside_keep := strings.format("{}/keep.txt", outside_dir)
       fs.write_text(outside_cfg, "provider = evil\n") catch {}
@@ -4474,9 +4473,9 @@ fn test_preview92_root_and_hook_paths() {
       fs.make_directory_all(rm_tree) catch {}
       ln4: [4]str = [ln_bin, "-s", outside_dir, strings.format("{}/linkdir", rm_tree)]
       _ = run_lab_cmd(ln_bin, ln4[..], ".") catch {}
-      remove_dir_recursive(rm_tree, 0)
-      testing.expect(!fs.exists(rm_tree), "remove_dir_recursive removes target directory")
-      testing.expect(fs.exists(outside_keep), "remove_dir_recursive must not follow symlink into outside dir")
+      fs.remove_tree_in(rm_tree) catch {}
+      testing.expect(!fs.exists(rm_tree), "fs.remove_tree_in removes target directory")
+      testing.expect(fs.exists(outside_keep), "fs.remove_tree_in must not follow symlink into outside dir")
     }
   }
 }
@@ -5197,9 +5196,6 @@ fn test_wave4c_doctor_auto_and_stall() {
     etag1 := runs_list_etag(perf_eng, 1000)
     etag2 := runs_list_etag(perf_eng, 1000)
     testing.expect(etag1.len > 0 && etag1 == etag2, "runs_list_etag must be deterministic without mutations")
-
-    // 7. Spellcheck dictionary probe should never error
-    _ = detect_os_spellcheck_dict()
   }
 }
 
@@ -5410,4 +5406,38 @@ fn test_db_x1_external_content_fts5_migration_and_consistency() {
       testing.expect(disc.tools[i].id == item.id, "parallel run_discovery must preserve exact catalog order")
     }
   }
+}
+
+fn test_hook_approve_fail_closed_and_warm_terminal_nil_guard() {
+  // 1. cmd_hook_approve fail-closed gate on empty/malformed stdin:
+  //    Only standalone Antigravity CLI with both DUET_RUN_ID and DUET_URL unset may allow.
+  testing.expect(
+    hook_invalid_payload_decision(true, "", "") == "allow",
+    "standalone antigravity without DUET_RUN_ID or DUET_URL should allow",
+  )
+  testing.expect(
+    hook_invalid_payload_decision(true, "", "http://127.0.0.1:4321") == "deny",
+    "antigravity with DUET_URL set must fail closed on empty/malformed stdin",
+  )
+  testing.expect(
+    hook_invalid_payload_decision(true, "run-123", "") == "deny",
+    "antigravity with DUET_RUN_ID set must fail closed on empty/malformed stdin",
+  )
+  testing.expect(
+    hook_invalid_payload_decision(false, "", "") == "deny",
+    "claude hook without DUET_RUN_ID or DUET_URL must fail closed on empty/malformed stdin",
+  )
+  testing.expect(
+    hook_invalid_payload_decision(false, "", "http://127.0.0.1:4321") == "deny",
+    "claude hook with DUET_URL set must fail closed on empty/malformed stdin",
+  )
+  testing.expect(
+    hook_invalid_payload_decision(false, "run-123", "http://127.0.0.1:4321") == "deny",
+    "claude hook with DUET_RUN_ID set must fail closed on empty/malformed stdin",
+  )
+
+  // 2. warm_terminal_worker_entry must guard nil args / nil eng before deferring lock unlock.
+  warm_terminal_worker_entry(nil)
+  nil_eng_args := WarmTermArgs{ eng: nil, cols: 80, rows: 24 }
+  warm_terminal_worker_entry(&nil_eng_args)
 }

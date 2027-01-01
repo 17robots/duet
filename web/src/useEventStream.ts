@@ -4,8 +4,8 @@ import type { SharedBrowserUpdate } from "./PreviewPane";
 import { playAttentionChime, playDoneChime } from "./sound";
 import {
   LIVE_EVENTS_CAP,
-  mergeIntoEventsAndSteps as mergeStreamBatch,
-} from "./streamMerge";
+  mergeStreamBatch,
+} from "@duet/core/stream";
 import { makeColId } from "./stripState";
 import type { AppearancePrefs } from "./themes";
 import { isRunSettled } from "./triageModel";
@@ -20,16 +20,6 @@ import type {
   UsageSummaryResponse,
 } from "./types";
 import { safeHttpUrl } from "./urlSafety";
-
-export interface OfflineSteerItem {
-  machineId: string;
-  runId: string;
-  note: string;
-  prov: string;
-  model: string;
-  effort: string;
-  mode: string;
-}
 
 /**
  * Mutable per-machine SSE session state persisted across `streamEpoch` reconnects so

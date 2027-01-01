@@ -609,10 +609,6 @@ fn provider_login_cmd(kind: str, bin_path: str, cmd_in: str) str in region {
   return ""
 }
 
-fn detect_providers(cfg: *const DuetConfig) []ProviderStatus in region out_reg {
-  return detect_providers_with_engine(cfg, nil)
-}
-
 fn detect_providers_with_engine(cfg: *const DuetConfig, eng: *Engine) []ProviderStatus in region out_reg {
   out := #alloc_many(ProviderStatus, cfg.providers.len)
   for item, i in cfg.providers {

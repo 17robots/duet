@@ -602,7 +602,7 @@ fn cmd_html_render(args: []str) i32 in region {
     return 2
   }
   if html_inline.len == 0 && file_path.len > 0 {
-    html_inline = read_text_capped(file_path, 2 * MiB) catch {
+    html_inline = fs.read_text_bounded(file_path, 2 * MiB) catch {
       console.eprintln("duet html-render: could not read {}", file_path)
       return 1
     }
@@ -759,7 +759,7 @@ fn cmd_ask(args: []str) i32 in region out {
     return 2
   }
   if spec_json.len == 0 && spec_file.len > 0 {
-    spec_json = read_text_capped(spec_file, 256 * KiB) catch {
+    spec_json = fs.read_text_bounded(spec_file, 256 * KiB) catch {
       console.eprintln("duet ask: could not read {}", spec_file)
       return 1
     }
@@ -849,14 +849,6 @@ fn cmd_ask(args: []str) i32 in region out {
   }
   console.eprintln("duet ask: timed out waiting for user response")
   return 4
-}
-
-fn hook_to_lower(s: str) str in region {
-  out := #alloc_many(u8, s.len)
-  for b, i in s {
-    if b >= 'A' && b <= 'Z' { out[i] = b + 32 } else { out[i] = b }
-  }
-  return #cast(str, out)
 }
 
 fn normalize_shell_for_guard(raw_cmd: str) str in region {
@@ -1227,7 +1219,7 @@ fn hook_allow_file(run_id: str) str in region {
 
 fn hook_is_tool_allowed_in_thread(run_id: str, tool_name: str) bool in region {
   if run_id.len == 0 || tool_name.len == 0 || !is_safe_relay_id(run_id, 128) { return false }
-  raw := read_text_capped(hook_allow_file(run_id), 16 * KiB) catch { return false }
+  raw := fs.read_text_bounded(hook_allow_file(run_id), 16 * KiB) catch { return false }
   needle := strings.format("\n{}\n", tool_name)
   wrapped := strings.format("\n{}\n", raw)
   return strings.contains(wrapped, needle)
@@ -1236,7 +1228,7 @@ fn hook_is_tool_allowed_in_thread(run_id: str, tool_name: str) bool in region {
 fn hook_remember_tool_allowed(run_id: str, tool_name: str) in region {
   if run_id.len == 0 || tool_name.len == 0 || !is_safe_relay_id(run_id, 128) { return }
   path := hook_allow_file(run_id)
-  prev := read_text_capped(path, 16 * KiB) catch ""
+  prev := fs.read_text_bounded(path, 16 * KiB) catch ""
   next := strings.format("{}{}\n", prev, tool_name)
   _ = write_private_text(path, next)
 }
@@ -1304,6 +1296,17 @@ fn finish_hook_decision(
   return 0
 }
 
+fn hook_allow_unattached(is_antigravity: bool, run_id: str, duet_url: str) bool {
+  return is_antigravity && run_id.len == 0 && duet_url.len == 0
+}
+
+fn hook_invalid_payload_decision(is_antigravity: bool, run_id: str, duet_url: str) str {
+  if hook_allow_unattached(is_antigravity, run_id, duet_url) {
+    return "allow"
+  }
+  return "deny"
+}
+
 fn cmd_hook_approve(args: []str) i32 in region out {
   is_antigravity := false
   for a in args {
@@ -1311,8 +1314,10 @@ fn cmd_hook_approve(args: []str) i32 in region out {
       is_antigravity = true
     }
   }
-  // Check DUET_RUN_ID BEFORE reading/parsing stdin so attached runs always fail closed on bad/empty stdin.
+  // Check DUET_RUN_ID and DUET_URL BEFORE reading/parsing stdin so attached runs
+  // and Duet-spawned agents always fail closed on bad/empty stdin.
   run_id := process.environment_or("DUET_RUN_ID", "")
+  duet_url_env := process.environment_or("DUET_URL", "")
   if run_id.len > 0 && !is_safe_relay_id(run_id, 128) {
     print_hook_decision(is_antigravity, "deny", "Invalid DUET_RUN_ID")
     return 0
@@ -1331,21 +1336,19 @@ fn cmd_hook_approve(args: []str) i32 in region out {
   }
   raw_in := strings.trim(strings.text(&b))
   if raw_in.len == 0 {
-    if run_id.len > 0 {
-      print_hook_decision(is_antigravity, "deny", "Empty hook payload")
-      return 0
-    }
-    print_hook_decision(is_antigravity, "allow", "")
+    dec := hook_invalid_payload_decision(is_antigravity, run_id, duet_url_env)
+    reason := ""
+    if dec == "deny" { reason = "Empty hook payload" }
+    print_hook_decision(is_antigravity, dec, reason)
     return 0
   }
 
   parsed := json.parse_borrowed(raw_in) catch nil
   if parsed == nil || !json.is_object(parsed) {
-    if run_id.len > 0 {
-      print_hook_decision(is_antigravity, "deny", "Malformed hook payload")
-      return 0
-    }
-    print_hook_decision(is_antigravity, "allow", "")
+    dec := hook_invalid_payload_decision(is_antigravity, run_id, duet_url_env)
+    reason := ""
+    if dec == "deny" { reason = "Malformed hook payload" }
+    print_hook_decision(is_antigravity, dec, reason)
     return 0
   }
   tool_call := json.object_get(parsed, "toolCall")
@@ -1365,8 +1368,7 @@ fn cmd_hook_approve(args: []str) i32 in region out {
   // If no Duet run context is attached: allow standalone Antigravity CLI when DUET_URL is also unset,
   // but fail closed when invoked from inside a Duet-spawned agent (DUET_URL set) or Claude hook.
   if run_id.len == 0 {
-    duet_url_env := process.environment_or("DUET_URL", "")
-    if is_antigravity && duet_url_env.len == 0 {
+    if hook_allow_unattached(is_antigravity, run_id, duet_url_env) {
       print_hook_decision(is_antigravity, "allow", "")
       return 0
     }

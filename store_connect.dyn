@@ -13,10 +13,6 @@ fn get_kv_setting_db(eng: *Engine, key: str) str in region {
   return get_setting_raw(eng, key, "")
 }
 
-fn set_kv_setting_db(eng: *Engine, key: str, val: str) {
-  set_setting_raw(eng, key, val)
-}
-
 fn create_pairing_code_db(eng: *Engine, code: str, ttl_ms: i64) i64 {
   now := unix_ms()
   exp := now + ttl_ms

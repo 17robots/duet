@@ -1103,44 +1103,28 @@ export function CommandPalette(props: CommandPaletteProps) {
               onInput={(e) => setQuery(e.currentTarget.value)}
               onKeyDown={(e) => {
                 const list = items();
+                const selectAndScroll = (idx: number) => {
+                  if (list.length === 0) return;
+                  setSelectedIdx(idx);
+                  requestAnimationFrame(() => {
+                    listRef?.querySelector<HTMLElement>(`[data-palette-idx="${idx}"]`)?.scrollIntoView({ block: "nearest" });
+                  });
+                };
                 if (e.key === "Escape") {
                   e.preventDefault();
                   props.onClose();
                 } else if (e.key === "ArrowDown") {
                   e.preventDefault();
-                  if (list.length > 0) {
-                    const next = (selectedIdx() + 1) % list.length;
-                    setSelectedIdx(next);
-                    requestAnimationFrame(() => {
-                      listRef?.querySelector<HTMLElement>(`[data-palette-idx="${next}"]`)?.scrollIntoView({ block: "nearest" });
-                    });
-                  }
+                  selectAndScroll((selectedIdx() + 1) % Math.max(1, list.length));
                 } else if (e.key === "ArrowUp") {
                   e.preventDefault();
-                  if (list.length > 0) {
-                    const next = (selectedIdx() - 1 + list.length) % list.length;
-                    setSelectedIdx(next);
-                    requestAnimationFrame(() => {
-                      listRef?.querySelector<HTMLElement>(`[data-palette-idx="${next}"]`)?.scrollIntoView({ block: "nearest" });
-                    });
-                  }
+                  selectAndScroll((selectedIdx() - 1 + list.length) % Math.max(1, list.length));
                 } else if (e.key === "Home") {
                   e.preventDefault();
-                  if (list.length > 0) {
-                    setSelectedIdx(0);
-                    requestAnimationFrame(() => {
-                      listRef?.querySelector<HTMLElement>('[data-palette-idx="0"]')?.scrollIntoView({ block: "nearest" });
-                    });
-                  }
+                  selectAndScroll(0);
                 } else if (e.key === "End") {
                   e.preventDefault();
-                  if (list.length > 0) {
-                    const last = list.length - 1;
-                    setSelectedIdx(last);
-                    requestAnimationFrame(() => {
-                      listRef?.querySelector<HTMLElement>(`[data-palette-idx="${last}"]`)?.scrollIntoView({ block: "nearest" });
-                    });
-                  }
+                  selectAndScroll(list.length - 1);
                 } else if (e.key === "Enter") {
                   e.preventDefault();
                   const idx = Math.max(0, Math.min(selectedIdx(), list.length - 1));

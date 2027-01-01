@@ -6,22 +6,11 @@ import {
   parsePromptSpec,
   promptTypeBadgeLabel as typeBadgeLabel,
   resolveAnswerDisplay,
-  type PromptOption,
   type PromptQuestion,
-  type PromptQuestionType,
-  type PromptSpec,
 } from "@duet/core/prompts";
 import { For, Show, createEffect, createMemo, createSignal } from "solid-js";
 import { IconAlertTriangle, IconLock } from "./icons";
 import { isSpellCheckEnabled } from "./spellcheck";
-
-export {
-  parsePromptSpec,
-  type PromptOption,
-  type PromptQuestion,
-  type PromptQuestionType,
-  type PromptSpec,
-};
 
 export interface PromptInputCardProps {
   title?: string;

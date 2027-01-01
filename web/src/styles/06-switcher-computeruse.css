@@ -1219,7 +1219,6 @@
 [data-theme="paper"] .html-render-float-bar,
 [data-theme="paper"] .prompt-card,
 [data-theme="paper"] .tasks-card,
-[data-theme="paper"] .pr-review-bar,
 [data-theme="paper"] .pr-file-card,
 [data-theme="paper"] .cp-scrubber,
 [data-theme="paper"] .shared-browser-stage,
@@ -1228,27 +1227,6 @@
 }
 
 /* ===== Split Diff, Batch Review Queue & Reviewed Checkboxes ===== */
-.diff-mode-toggle {
-  display: inline-flex;
-  align-items: center;
-  border: 1px solid var(--border);
-  border-radius: 7px;
-  overflow: hidden;
-  background: var(--bg-soft);
-}
-.diff-mode-btn {
-  border: 0;
-  background: transparent;
-  color: var(--text-muted);
-  font-size: 11px;
-  font-weight: 500;
-  padding: 2px 8px;
-  cursor: pointer;
-}
-.diff-mode-btn.active {
-  background: var(--accent-soft);
-  color: var(--accent);
-}
 .diff-split-scroll {
   overflow-x: auto;
 }
@@ -1501,7 +1479,6 @@
   gap: 5px;
 }
 .wf-pipe-arrow,
-.analytics-kpi-label,
 .memory-hint {
   color: var(--text-dim);
   font-size: 11px;
@@ -1582,27 +1559,6 @@
   display: inline-flex;
   gap: 5px;
   flex: 0 0 auto;
-}
-.analytics-kpi-row {
-  display: grid;
-  grid-template-columns: repeat(4, minmax(0, 1fr));
-  gap: 8px;
-  margin-top: 4px;
-}
-.analytics-kpi {
-  padding: 10px 12px;
-  border-radius: 9px;
-  border: 1px solid var(--border);
-  background: rgba(255, 255, 255, 0.02);
-  display: flex;
-  flex-direction: column;
-  gap: 3px;
-}
-
-.analytics-kpi-val {
-  font-family: var(--mono);
-  font-size: 17px;
-  color: var(--text);
 }
 .analytics-list {
   display: flex;

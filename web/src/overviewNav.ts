@@ -742,32 +742,6 @@ export function applyOverviewSearchSuggestion(rawQuery: string, insert: string):
   return `${rawQuery.slice(0, idx)}${insert}`;
 }
 
-export function removeOverviewSearchToken(rawQuery: string, tokenRaw: string): string {
-  const parts = rawQuery.trim().split(/\s+/).filter(Boolean);
-  let removed = false;
-  const kept = parts.filter((p) => {
-    if (!removed && p === tokenRaw) {
-      removed = true;
-      return false;
-    }
-    return true;
-  });
-  return kept.join(" ");
-}
-
-export function toggleOverviewActiveToken(rawQuery: string): { nextQuery: string; isActive: boolean } {
-  const parsed = parseOverviewSearchQuery(rawQuery);
-  const existing = parsed.tokens.find((t) => t.key === "is" && t.value === "active");
-  if (existing) {
-    return { nextQuery: removeOverviewSearchToken(rawQuery, existing.raw), isActive: false };
-  }
-  const trimmed = rawQuery.trim();
-  return {
-    nextQuery: trimmed ? `is:active ${trimmed}` : "is:active ",
-    isActive: true,
-  };
-}
-
 export function toggleOverviewActivePill(
   tokens: readonly OverviewSearchToken[],
 ): { nextTokens: OverviewSearchToken[]; isActive: boolean } {

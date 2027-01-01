@@ -33,14 +33,6 @@ export function IconChevronDown(p: IconProps) {
   );
 }
 
-export function IconMessage(p: IconProps) {
-  return (
-    <svg {...base(p)}>
-      <path d="M2.5 4.25A1.75 1.75 0 0 1 4.25 2.5h7.5A1.75 1.75 0 0 1 13.5 4.25v5.5a1.75 1.75 0 0 1-1.75 1.75H6.25L3.25 13.5v-2h-.75A1.75 1.75 0 0 1 2.5 9.75v-5.5Z" />
-    </svg>
-  );
-}
-
 export function IconTerminal(p: IconProps) {
   return (
     <svg {...base(p)}>
@@ -395,32 +387,6 @@ export function IconClock(p: IconProps) {
     <svg {...base(p)}>
       <circle cx="8" cy="8" r="5.5" />
       <path d="M8 5.25V8l2 1.25" />
-    </svg>
-  );
-}
-
-export function IconInbox(p: IconProps) {
-  return (
-    <svg {...base(p)}>
-      <path d="M2.75 9.25V4.5a1.5 1.5 0 0 1 1.5-1.5h7.5a1.5 1.5 0 0 1 1.5 1.5v4.75" />
-      <path d="M2.75 9.25h3l1 1.75h2.5l1-1.75h3v2.25a1.5 1.5 0 0 1-1.5 1.5h-7.5a1.5 1.5 0 0 1-1.5-1.5V9.25Z" />
-    </svg>
-  );
-}
-
-export function IconActivity(p: IconProps) {
-  return (
-    <svg {...base(p)}>
-      <path d="M2 8.5h2.5l1.75-4.5 2.5 8 2-5.5 1.25 2H14" />
-    </svg>
-  );
-}
-
-export function IconCircleDot(p: IconProps) {
-  return (
-    <svg {...base(p)}>
-      <circle cx="8" cy="8" r="5.5" />
-      <circle cx="8" cy="8" r="1.5" fill="currentColor" stroke="none" />
     </svg>
   );
 }

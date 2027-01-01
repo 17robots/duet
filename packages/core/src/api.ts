@@ -13,7 +13,6 @@ import type {
   ComputerActionResponse,
   ComputerScreenshotResponse,
   ComputerStatusResponse,
-  ConfigResponse,
   ConflictRadarResponse,
   ConnectionRecord,
   ConnectionsListResponse,
@@ -40,7 +39,6 @@ import type {
   GuestShareItem,
   HandoffRunResponse,
   HtmlPreviewResponse,
-  HtmlRenderResponse,
   ImportApplyResponse,
   ImportFileResponse,
   ImportScanResponse,
@@ -49,7 +47,6 @@ import type {
   JjActionResponse,
   JjStatusResponse,
   KnowledgeListResponse,
-  LabLanguageInfo,
   LabRunResponse,
   LazyFileEntry,
   MergeWorktreeResponse,
@@ -57,7 +54,6 @@ import type {
   PermissionAuditResponse,
   PrActionResponse,
   PrChecksResponse,
-  PrDetailResponse,
   PrFullResponse,
   PrInspectResponse,
   PrListResponse,
@@ -82,7 +78,6 @@ import type {
   RunQueueResponse,
   RunRecord,
   RunSearchHit,
-  SaveConfigResponse,
   SavedViewRecord,
   SaveWorkflowResponse,
   ScheduleRecord,
@@ -99,18 +94,15 @@ import type {
   TerminalInfo,
   TerminalReadResponse,
   TerminalTailResponse,
-  ThreadGroupRecord,
   UploadResponse,
   UsageDashboardResponse,
   UsageSummaryResponse,
-  ValidateWorkflowResponse,
   VcsCommitResponse,
   VcsPrCreateResponse,
   VcsShipStatusResponse,
   VoiceTranscribeResponse,
   WorkflowFileInfo,
   WorkflowQuestionRecord,
-  WorkspaceSummaryItem,
 } from "./types";
 
 export interface CoreRequestOptions {
@@ -220,8 +212,6 @@ export function createCoreApi(request: CoreTransport, opts?: CoreApiOptions) {
         original_file: payload.original_file ?? "",
       }),
     workflowDelete: (name: string) => del<{ ok: boolean }>(`/api/workflows/${enc(name)}`),
-    validateWorkflow: (source: string) =>
-      post<ValidateWorkflowResponse>("/api/workflows/validate", { source }),
     workflowQuestionsList: () =>
       get<{ questions: WorkflowQuestionRecord[] }>("/api/workflows/questions"),
     workflowQuestionAnswer: (id: string, choice: string, reason = "") =>
@@ -370,36 +360,7 @@ export function createCoreApi(request: CoreTransport, opts?: CoreApiOptions) {
       }),
     searchRuns: (q: string) => get<RunSearchHit[]>(`/api/runs/search?q=${enc(q)}`),
 
-    // Run HTML Renders, Interactive Prompts, Board
-    runHtmlRender: (
-      id: string,
-      payload: { title?: string; html?: string; path?: string; height?: number; step_id?: string },
-    ) =>
-      post<HtmlRenderResponse>(`/api/runs/${enc(id)}/html-render`, {
-        step_id: payload.step_id ?? "",
-        title: payload.title ?? "Interactive HTML",
-        html: payload.html ?? "",
-        path: payload.path ?? "",
-        height: payload.height ?? 480,
-      }),
-    runPromptsList: (id: string) => get<RunPromptRecord[]>(`/api/runs/${enc(id)}/prompts`),
-    runPromptCreate: (
-      id: string,
-      payload: {
-        title?: string;
-        description?: string;
-        spec_json: string;
-        is_secret?: boolean;
-        step_id?: string;
-      },
-    ) =>
-      post<RunPromptRecord>(`/api/runs/${enc(id)}/prompts`, {
-        step_id: payload.step_id ?? "",
-        title: payload.title ?? "",
-        description: payload.description ?? "",
-        spec_json: payload.spec_json,
-        is_secret: Boolean(payload.is_secret),
-      }),
+    // Run Interactive Prompts, Board
     runPromptAnswer: (runId: string, promptId: string, responseJson: string) =>
       post<RunPromptRecord>(`/api/runs/${enc(runId)}/prompts/${enc(promptId)}/answer`, {
         response_json: responseJson,
@@ -458,7 +419,6 @@ export function createCoreApi(request: CoreTransport, opts?: CoreApiOptions) {
         path,
         content,
       }),
-    threadGroupsList: () => get<{ groups: ThreadGroupRecord[] }>("/api/thread-groups"),
     threadGroupsUpsert: (payload: {
       id?: string;
       name: string;
@@ -539,7 +499,6 @@ export function createCoreApi(request: CoreTransport, opts?: CoreApiOptions) {
       ),
     knowledgeSave: (payload: { workspace: string; dir: string; path: string; content: string }) =>
       put<{ ok: boolean; path?: string; error?: string }>("/api/knowledge", payload),
-    workspacesList: () => get<WorkspaceSummaryItem[]>("/api/workspaces"),
     skillsList: (dir = ".") => get<SkillInfo[]>(`/api/skills?dir=${enc(dir || ".")}`),
     skillRead: (name: string, dir = ".") =>
       get<SkillReadResponse>(`/api/skills/read?dir=${enc(dir)}&name=${enc(name)}`),
@@ -758,10 +717,6 @@ export function createCoreApi(request: CoreTransport, opts?: CoreApiOptions) {
       ]);
       return get<PrListResponse>(`/api/prs${qs}`);
     },
-    prDetail: (number: string, dir = ".") =>
-      get<PrDetailResponse>(`/api/prs/${enc(number)}?dir=${enc(dir)}`),
-    prViewedGet: (number: string, dir = ".") =>
-      get<PrViewedFilesResponse>(`/api/prs/${enc(number)}/viewed?dir=${enc(dir || ".")}`),
     prViewedSet: (number: string, dir: string, path: string, viewed: boolean, head_sha?: string) =>
       post<PrViewedFilesResponse>(`/api/prs/${enc(number)}/viewed`, {
         dir: dir || ".",
@@ -956,7 +911,6 @@ export function createCoreApi(request: CoreTransport, opts?: CoreApiOptions) {
       get<TerminalTailResponse>(
         `/api/terminals/tail?id=${enc(tailOpts?.id ?? "")}&dir=${enc(tailOpts?.dir ?? "")}`,
       ),
-    labLanguages: () => get<LabLanguageInfo[]>("/api/lab/languages"),
     labRun: (language: string, source: string, mode: "run" | "check" = "run") =>
       post<LabRunResponse>("/api/lab/run", { language, source, mode }, 45_000),
 
@@ -1086,8 +1040,6 @@ export function createCoreApi(request: CoreTransport, opts?: CoreApiOptions) {
       post<VoiceTranscribeResponse>("/api/voice/transcribe", { mime_type, data_base64 }, 60_000),
 
     // Config, Settings, Sync, Schedules, Permissions, Connections, Import, Bridge
-    configGet: () => get<ConfigResponse>("/api/config"),
-    configSave: (source: string) => post<SaveConfigResponse>("/api/config", { source }),
     configOpen: () =>
       post<{ ok: boolean; editor: string; path: string; error: string }>("/api/config/open"),
     settingsGet: () => get<AppSettings>("/api/settings"),

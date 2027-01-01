@@ -175,20 +175,6 @@
   color: var(--accent);
 }
 
-.kb-ws-chip.kb-ws-manage-chip {
-  background: transparent;
-  border-color: transparent;
-  color: var(--text-dim);
-  padding: 0 7px;
-  font-weight: 500;
-}
-
-.kb-ws-chip.kb-ws-manage-chip:hover {
-  background: var(--surface-3);
-  border-color: var(--border);
-  color: var(--text-soft);
-}
-
 .kb-ws-dot {
   width: 6px;
   height: 6px;

@@ -2,7 +2,6 @@ import { For, Show, type Accessor, type Setter } from "solid-js";
 import { parsePrUrl, prChecksSummary, type PrReference } from "@duet/core/pr";
 import { api } from "./api";
 import type { PrCheckItem, PrInspectResponse, PrSummary } from "./types";
-import { safeHttpUrl } from "./urlSafety";
 import { isSpellCheckEnabled } from "./spellcheck";
 
 export interface DiffFileChunk {
@@ -159,10 +158,6 @@ export function prRefFromSummary(pr: PrSummary): PrReference {
   };
 }
 
-export function prCheckBucketCls(bucket: string): "ok" | "err" | "warn" {
-  return bucket === "pass" ? "ok" : bucket === "fail" ? "err" : "warn";
-}
-
 export function prCheckBucketGlyph(bucket: string, pendingChar = "⋯"): string {
   if (bucket === "pass") return "✓";
   if (bucket === "fail") return "✕";
@@ -256,26 +251,6 @@ export async function togglePrFileViewedOptimistic(
     setSet(new Set(res.files));
   } catch {
     // Keep optimistic state
-  }
-}
-
-export async function runPrGuardedAction(
-  busy: Accessor<boolean>,
-  setBusy: Setter<boolean>,
-  setFeedback: Setter<{ ok: boolean; text: string } | null>,
-  fn: () => Promise<boolean>,
-  fallbackErr: string,
-): Promise<boolean> {
-  if (busy()) return false;
-  setBusy(true);
-  setFeedback(null);
-  try {
-    return await fn();
-  } catch (e) {
-    setFeedback({ ok: false, text: e instanceof Error ? e.message : fallbackErr });
-    return false;
-  } finally {
-    setBusy(false);
   }
 }
 
@@ -420,43 +395,6 @@ export function DiffInlineCommentForm(props: {
         </button>
       </Show>
     </form>
-  );
-}
-
-export function PrCheckPill(props: { check: PrCheckItem }) {
-  const cls = () => prCheckBucketCls(props.check.bucket);
-  const isPending = () => props.check.bucket === "pending";
-  const glyph = () => prCheckBucketGlyph(props.check.bucket, "•");
-  const safeLink = () => safeHttpUrl(props.check.link);
-  const title = () => `${props.check.name}: ${props.check.state}`;
-  const icon = () => (
-    <Show when={isPending()} fallback={<span>{glyph()}</span>}>
-      <Spinner size={10} />
-    </Show>
-  );
-  return (
-    <Show
-      when={safeLink()}
-      fallback={
-        <span class={`pr-check-pill ${cls()}`} title={title()}>
-          {icon()}
-          <span>{props.check.name}</span>
-        </span>
-      }
-    >
-      {(url) => (
-        <a
-          class={`pr-check-pill ${cls()}`}
-          href={url()}
-          target="_blank"
-          rel="noopener noreferrer"
-          title={title()}
-        >
-          {icon()}
-          <span>{props.check.name}</span>
-        </a>
-      )}
-    </Show>
   );
 }
 

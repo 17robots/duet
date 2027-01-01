@@ -30,16 +30,11 @@ const KNOWN_BASENAMES = new Set([
 const FILE_LINK_RE =
   /(^|[\s([{"'`=,])((?:(?:\.\.?\/|\/|~\/)?(?:[A-Za-z0-9_.@-]+\/)+[A-Za-z0-9_.@-]+|[A-Za-z0-9_.-]+\.[A-Za-z0-9]{1,10})(?::(\d+)(?::(\d+))?|\((\d+)(?:,(\d+))?\))?)/g;
 
-const URL_SCHEME_RE = /^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//;
 const VERSION_OR_IP_RE = /^(?:v?\d+(?:\.\d+)+(?::\d+)?)$/;
 
 function isLikelyFilePath(rawPath: string): boolean {
   if (!rawPath || rawPath.length < 2) return false;
-  if (URL_SCHEME_RE.test(rawPath)) return false;
   if (VERSION_OR_IP_RE.test(rawPath)) return false;
-  if (rawPath.startsWith("http:") || rawPath.startsWith("https:") || rawPath.startsWith("mailto:")) {
-    return false;
-  }
   const clean = rawPath.replace(/\/+$/, "");
   const parts = clean.split("/");
   const base = parts[parts.length - 1] || "";
@@ -74,9 +69,6 @@ export function findTerminalFileLinks(lineText: string): TerminalFileLinkMatch[]
     if (!full) continue;
 
     const startIndex = m.index + prefix.length;
-    // Skip paths inside URLs like https://github.com/org/repo/blob/main/file.ts
-    const before = lineText.slice(Math.max(0, startIndex - 12), startIndex);
-    if (/(?:https?|wss?|file|git|ssh):\/\/$/i.test(before)) continue;
 
     const lineStr = m[3] || m[5];
     const colStr = m[4] || m[6];

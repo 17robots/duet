@@ -165,7 +165,6 @@ interface ThreadScreenProps {
   waitingCount?: number;
   homeViewMode?: "strip" | "board";
   showTopTabStrip?: boolean;
-  canPingPong?: boolean;
   unreadRunIds?: Record<string, boolean>;
   quickActionsRef?: React.MutableRefObject<{
     toggleTerm: () => void;
@@ -205,7 +204,6 @@ export const ThreadScreen = memo(function ThreadScreen({
   waitingCount = 0,
   homeViewMode = "strip",
   showTopTabStrip = false,
-  canPingPong = false,
   unreadRunIds = EMPTY_BOOL_MAP,
   quickActionsRef,
 }: ThreadScreenProps) {
@@ -224,7 +222,6 @@ export const ThreadScreen = memo(function ThreadScreen({
     openDrawer: onOpenDrawer,
     openOverview: onOpenOverview,
     openTabSwitcher: onOpenTabSwitcher,
-    jumpNextWaiting: onJumpNextWaiting,
     goHome: onGoHome,
     toggleHomeViewMode: onToggleHomeViewMode,
     openPalette: onOpenPalette,
@@ -1407,18 +1404,6 @@ export const ThreadScreen = memo(function ThreadScreen({
     return out;
   }, [run, detail?.children, runsByParent, infoOpen ? detailsMap : null]);
 
-  const hasLiveSubagents = useMemo(
-    () =>
-      subagentsForRun.some(
-        (s) =>
-          s.run.status === "running" ||
-          s.run.status === "pending" ||
-          s.run.status === "waiting_approval" ||
-          s.run.status === "waiting_input",
-      ),
-    [subagentsForRun],
-  );
-
   const allInfoPrs = useMemo<MobileThreadInfoPrItem[]>(() => {
     const out: MobileThreadInfoPrItem[] = [];
     const seen = new Set<string>();
@@ -1443,7 +1428,6 @@ export const ThreadScreen = memo(function ThreadScreen({
     () => subagentsForRun.filter((s) => isRunLiveStatus(s.run.status)).length,
     [subagentsForRun],
   );
-  const subTotalCount = subagentsForRun.length + sideChatsForRun.length + allInfoPrs.length;
 
   const tabPos = useMemo(
     () =>
@@ -2045,13 +2029,6 @@ export const ThreadScreen = memo(function ThreadScreen({
       : "";
   const activeFindQuery = findOpen ? findQuery.trim() : "";
 
-  const handleEditBranchTurn = useCallback(
-    (st: StepRecord, prevStepId: string, txt: string) => {
-      setEditBranchTarget({ step: st, prevStepId, userText: txt });
-    },
-    [],
-  );
-
   const handleEditBranchFromSheet = useCallback(
     (target: TurnActionTarget) => {
       setEditBranchTarget({
@@ -2159,10 +2136,6 @@ export const ThreadScreen = memo(function ThreadScreen({
           isActiveFindMatch={activeFindStepId === step.step_id}
           highlightQuery={activeFindQuery}
           onToggleBookmark={handleToggleBookmark}
-          onQuoteAssistant={handleQuoteAssistant}
-          onEditBranch={handleEditBranchTurn}
-          onSaveSnippet={handleSaveSnippet}
-          onBranchSideFromTurn={handleBranchSideFromTurn}
           onRewindCheckpoint={handleRewindCheckpoint}
           onOpenDiff={onOpenDiff}
         />
@@ -2215,10 +2188,6 @@ export const ThreadScreen = memo(function ThreadScreen({
       activeFindStepId,
       activeFindQuery,
       handleToggleBookmark,
-      handleQuoteAssistant,
-      handleEditBranchTurn,
-      handleSaveSnippet,
-      handleBranchSideFromTurn,
       handleRewindCheckpoint,
       onOpenDiff,
     ],
@@ -4038,13 +4007,11 @@ export const ThreadScreen = memo(function ThreadScreen({
       <MobileBottomDock
         visible={bottomDockVisible}
         scrollCollapsed={dockScrollHidden}
-        surface={run ? "thread" : "blank"}
         bottomInset={insets.bottom}
         activeWorkspace={run ? activeWorkspace : draftWorkspace || "home"}
         tabBadgeText={tabPos.badgeText}
         hasSiblingActivity={hasSiblingActivity}
         waitingCount={waitingCount}
-        hasRun={Boolean(run)}
         liveSubCount={liveSubCount}
         canGlide={wsColumns.length + activeWsPanes.length >= 2}
         prevTabLabel={adjTabs.prevLabel}
@@ -4058,12 +4025,7 @@ export const ThreadScreen = memo(function ThreadScreen({
           setDockScrollHidden(false);
         }}
         onOpenTabSwitcher={onOpenTabSwitcher}
-        canPingPong={canPingPong}
-        onPingPongLast={() => {
-          actionsRef.current.pingPongLastTarget();
-        }}
         onOpenOverview={onOpenOverview}
-        onJumpNextWaiting={onJumpNextWaiting}
         onGoHome={onGoHome}
         onToggleHomeViewMode={onToggleHomeViewMode}
         onQuickTerminal={() => {
@@ -4806,16 +4768,6 @@ const styles = StyleSheet.create({
     gap: 4,
   },
   activityLine: { fontSize: 12, fontFamily: MONO_FONT, lineHeight: 17 },
-  copyChipBtn: {
-    paddingHorizontal: 7,
-    paddingVertical: 3,
-    borderRadius: 6,
-    borderWidth: StyleSheet.hairlineWidth,
-  },
-  copyChipTxt: {
-    fontSize: 11,
-    fontWeight: "600",
-  },
   toolBtn: {
     height: 28,
     paddingHorizontal: 9,
@@ -4885,13 +4837,6 @@ const styles = StyleSheet.create({
     borderWidth: 1,
     alignItems: "center",
     justifyContent: "center",
-  },
-  hdrIconTxt: {
-    fontSize: 15,
-    lineHeight: 16,
-    fontWeight: "600",
-    textAlign: "center",
-    includeFontPadding: false,
   },
   blankContent: { padding: 16, gap: 14, flexGrow: 1 },
   blankWsRow: { gap: 6 },
@@ -5010,11 +4955,6 @@ const styles = StyleSheet.create({
     borderLeftWidth: StyleSheet.hairlineWidth,
     justifyContent: "center",
     alignItems: "center",
-  },
-  raceBar: {
-    paddingHorizontal: 12,
-    paddingVertical: 8,
-    borderBottomWidth: StyleSheet.hairlineWidth,
   },
   raceBarTop: {
     flexDirection: "row",

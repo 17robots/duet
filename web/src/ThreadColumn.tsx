@@ -3,9 +3,7 @@ import { ActivityWindow } from "./ActivityWindow";
 import {
   formatStallDuration,
   parseStallWarningState,
-  type StallWarningState,
 } from "./stallAndPermissions";
-export { formatStallDuration, parseStallWarningState, type StallWarningState };
 import { api } from "./api";
 import { IconAlertTriangle, IconBell, IconBellOff, IconBranch, IconCheck, IconClock, IconCopy, IconEdit, IconFolder, IconGitPr, IconHome, IconLink, IconPaperclip, IconSearch, IconSparkles, IconStar, ProviderIcon } from "./icons";
 import { type KeybindMap, formatChord, matchChord } from "./keybinds";
@@ -70,7 +68,6 @@ import {
 import { UserMessageBubble, buildTurnLink, copyTextToClipboard } from "./UserMessageBubble";
 import {
   VoiceInputButton,
-  speakAssistantReply,
   speakTextRich,
   stopSpeakingReply,
   useReadAloudState,
@@ -1937,7 +1934,7 @@ export function ThreadPane(props: ThreadPaneProps) {
       const last = steps()[steps().length - 1];
       if (last?.output?.trim()) {
         lastSpokenStepId = st.stepId;
-        speakAssistantReply(last.output);
+        speakTextRich(last.output);
       }
     },
   );
@@ -2703,7 +2700,6 @@ export function ThreadPane(props: ThreadPaneProps) {
       };
     },
   );
-  const [outlineBookmarkedOnly, setOutlineBookmarkedOnly] = createSignal(false);
   const loadBookmarkedTurns = (rid: string): string[] => {
     try {
       const raw = localStorage.getItem("duet.bookmarkedTurns.v1");
@@ -2829,14 +2825,18 @@ export function ThreadPane(props: ThreadPaneProps) {
     }
   };
 
+  const fireAndForgetSteer = (text: string) => {
+    void Promise.resolve(
+      props.onSteer(text, composerProvider(), composerModel(), composerEffort(), composerMode()),
+    ).catch(() => {});
+  };
+
   const sendVerifyFailureToAgent = () => {
     const res = verifyResult();
     if (!res || res.ok) return;
     const prompt = `The verification check \`${res.command}\` failed (exit ${res.exit_code}). Please diagnose and fix the failure:\n\n\`\`\`\n${res.output.slice(-6000)}\n\`\`\``;
     setVerifyResult(null);
-    void Promise.resolve(
-      props.onSteer(prompt, composerProvider(), composerModel(), composerEffort(), composerMode()),
-    ).catch(() => {});
+    fireAndForgetSteer(prompt);
   };
 
   const threadUsage = createMemo(() => {
@@ -3915,12 +3915,11 @@ export function ThreadPane(props: ThreadPaneProps) {
                       <Show when={bookmarkedTurns().length > 0}>
                         <button
                           type="button"
-                          class={`mini-btn ${outlineTab() === "bookmarks" || outlineBookmarkedOnly() ? "active" : ""}`}
+                          class={`mini-btn ${outlineTab() === "bookmarks" ? "active" : ""}`}
                           title="Filter to bookmarked turns only"
                           onClick={() => {
                             const next = outlineTab() === "bookmarks" ? "all" : "bookmarks";
                             setOutlineTab(next);
-                            setOutlineBookmarkedOnly(next === "bookmarks");
                           }}
                         >
                           <IconStar size={10} filled />
@@ -3935,7 +3934,6 @@ export function ThreadPane(props: ThreadPaneProps) {
                           onClick={() => {
                             const next = outlineTab() === "highlights" ? "all" : "highlights";
                             setOutlineTab(next);
-                            setOutlineBookmarkedOnly(false);
                           }}
                         >
                           <span>✎ {threadHighlights().length}</span>
@@ -3993,7 +3991,7 @@ export function ThreadPane(props: ThreadPaneProps) {
                     >
                       <For
                         each={
-                          outlineTab() === "bookmarks" || outlineBookmarkedOnly()
+                          outlineTab() === "bookmarks"
                             ? steps().filter((s) => isTurnBookmarked(s.step_id))
                             : steps()
                         }
@@ -5611,17 +5609,7 @@ export function ThreadPane(props: ThreadPaneProps) {
                           activePrKey=""
                           onPreviewImage={props.onPreviewImage}
                           onRunInTerminal={props.onRunInTerminal}
-                          onSubmitInlinePrompt={(formatted) => {
-                            void Promise.resolve(
-                              props.onSteer(
-                                formatted,
-                                composerProvider(),
-                                composerModel(),
-                                composerEffort(),
-                                composerMode(),
-                              ),
-                            ).catch(() => {});
-                          }}
+                          onSubmitInlinePrompt={(formatted) => fireAndForgetSteer(formatted)}
                         />
                         </PaneErrorBoundary>
                       );
@@ -5995,15 +5983,7 @@ export function ThreadPane(props: ThreadPaneProps) {
                                     JSON.stringify({ answers: ans }),
                                   );
                                   if (isT3Synced() && formattedText) {
-                                    void Promise.resolve(
-                                      props.onSteer(
-                                        formattedText,
-                                        composerProvider(),
-                                        composerModel(),
-                                        composerEffort(),
-                                        composerMode(),
-                                      ),
-                                    ).catch(() => {});
+                                    fireAndForgetSteer(formattedText);
                                   }
                                 }}
                                 onDismiss={
@@ -6583,15 +6563,7 @@ export function ThreadPane(props: ThreadPaneProps) {
                             JSON.stringify({ answers: ans }),
                           );
                           if (isT3Synced() && formattedText) {
-                            void Promise.resolve(
-                              props.onSteer(
-                                formattedText,
-                                composerProvider(),
-                                composerModel(),
-                                composerEffort(),
-                                composerMode(),
-                              ),
-                            ).catch(() => {});
+                            fireAndForgetSteer(formattedText);
                           }
                         }}
                         onDismiss={

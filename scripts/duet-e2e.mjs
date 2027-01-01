@@ -28,6 +28,15 @@ function sleep(ms) {
   return new Promise((r) => setTimeout(r, ms));
 }
 
+const REAL_THREAD_NAV_ITEM_FN = `(el) => {
+  if (el.querySelector(".nav-kind-pill")) return false;
+  const key = el.getAttribute("data-nav-item-key") || "";
+  const paneId = key.includes("::") ? key.split("::").slice(1).join("::") : "";
+  if (/^(draft|term|diff|files|preview|cu|pr|img)-/.test(paneId)) return false;
+  const txt = (el.textContent || "").trim().toLowerCase();
+  return txt.length > 0 && !txt.startsWith("new chat");
+}`;
+
 async function waitForCdp(port, timeoutMs = 8000) {
   const start = Date.now();
   while (Date.now() - start < timeoutMs) {
@@ -310,15 +319,7 @@ async function run() {
         window.dispatchEvent(new KeyboardEvent("keydown", { key: "b", code: "KeyB", ctrlKey: true, bubbles: true, cancelable: true }));
         await new Promise((r) => setTimeout(r, 250));
       }
-      const isRealThreadNavItem = (el) => {
-        if (el.querySelector(".nav-kind-pill")) return false;
-        const key = el.getAttribute("data-nav-item-key") || "";
-        const paneId = key.includes("::") ? key.split("::").slice(1).join("::") : "";
-        if (/^(draft|term|diff|files|preview|cu|pr|img)-/.test(paneId)) return false;
-        const txt = (el.textContent || "").trim().toLowerCase();
-        return txt.length > 0 && !txt.startsWith("new chat");
-      };
-      const firstHit = [...document.querySelectorAll(".nav-surface .nav-item")].find(isRealThreadNavItem);
+      const firstHit = [...document.querySelectorAll(".nav-surface .nav-item")].find(${REAL_THREAD_NAV_ITEM_FN});
       if (!firstHit) return { skipped: true };
       firstHit.click();
       await new Promise((r) => setTimeout(r, 1400));
@@ -1005,14 +1006,7 @@ async function run() {
         document.querySelector('.ws-strip .thread-pane:not(.draft-pane):not(.terminal-pane):not(.diff-pane):not(.files-pane):not(.preview-pane):not(.cu-pane)');
       let activePane = findRealThreadPane();
       if (!activePane) {
-        const navChat = [...document.querySelectorAll('.nav-item')].find((el) => {
-          if (el.querySelector('.nav-kind-pill')) return false;
-          const key = el.getAttribute('data-nav-item-key') || '';
-          const paneId = key.includes('::') ? key.split('::').slice(1).join('::') : '';
-          if (/^(draft|term|diff|files|preview|cu|pr|img)-/.test(paneId)) return false;
-          const txt = (el.textContent || '').trim().toLowerCase();
-          return txt.length > 0 && !txt.startsWith('new chat');
-        });
+        const navChat = [...document.querySelectorAll('.nav-item')].find(${REAL_THREAD_NAV_ITEM_FN});
         if (navChat) {
           navChat.click();
           await new Promise((r) => setTimeout(r, 500));
@@ -1480,14 +1474,7 @@ async function run() {
         ) || null;
       let pane = findRealThreadPane();
       if (!pane) {
-        const navRow = [...document.querySelectorAll(".nav-item")].find((el) => {
-          if (el.querySelector(".nav-kind-pill")) return false;
-          const key = el.getAttribute("data-nav-item-key") || "";
-          const paneId = key.includes("::") ? key.split("::").slice(1).join("::") : "";
-          if (/^(draft|term|diff|files|preview|cu|pr|img)-/.test(paneId)) return false;
-          const txt = (el.textContent || "").trim().toLowerCase();
-          return txt.length > 0 && !txt.startsWith("new chat");
-        });
+        const navRow = [...document.querySelectorAll(".nav-item")].find(${REAL_THREAD_NAV_ITEM_FN});
         if (navRow) {
           navRow.click();
           await new Promise((r) => setTimeout(r, 400));

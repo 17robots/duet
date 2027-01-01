@@ -85,7 +85,7 @@ fn run_html_preview(eng: *Engine, req: *const HtmlPreviewRequest) HtmlPreviewRes
         error: "HTML preview path must be an .html/.htm file inside a registered workspace",
       }
     }
-    html_src = read_text_capped(req.path, 2 * MiB) catch {
+    html_src = fs.read_text_bounded(req.path, 2 * MiB) catch {
       return .{
         ok: false,
         error: strings.format("Could not read HTML file: {}", req.path),

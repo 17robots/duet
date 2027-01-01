@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { applyBatchToDetail, MOBILE_EVENTS_CAP, MOBILE_EVENTS_TRIM_TO, pruneDetailsMap } from "./streamPatch";
+import { applyBatchToDetail, MOBILE_EVENTS_CAP, MOBILE_EVENTS_TRIM_TO, pruneDetailsMap } from "@duet/core/stream";
 import type { EventRecord, RunDetailResponse, RunRecord, StepRecord } from "./types";
 
 function mkRun(overrides: Partial<RunRecord> = {}): RunRecord {

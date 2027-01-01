@@ -18,7 +18,7 @@ import { useSafeAreaInsets } from "react-native-safe-area-context";
 import { useBackHandler } from "./backHandlerStack";
 import {
   claimPairingOnUrls,
-  isEncryptedTransport,
+  isInsecureSecretTransport,
   parseQrOrDeepLink,
   pickReachableUrl,
   sanitizeUrls,
@@ -188,7 +188,7 @@ export function ConnectScreen({
       setErrorMsg("Enter a valid http:// or https:// desktop URL and 8-character pairing code.");
       return;
     }
-    if (!isEncryptedTransport(cleanUrl)) {
+    if (isInsecureSecretTransport(cleanUrl)) {
       Alert.alert(
         "Unencrypted HTTP Pairing",
         `You are about to send your pairing code and receive a device token over cleartext HTTP (${cleanUrl}). Use HTTPS (e.g. Tailscale HTTPS or a TLS proxy) unless you trust this local network.`,

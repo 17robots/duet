@@ -1,6 +1,6 @@
 import { For, Show, createEffect, createMemo, createProjection, createSignal, onCleanup } from "solid-js";
 import { api } from "./api";
-import { WIDTH_LABELS } from "./paneWidths";
+import { PaneHeaderActions } from "./PaneHeaderActions";
 import {
   IconAlertTriangle,
   IconBranch,
@@ -31,6 +31,7 @@ import {
 import {
   buildSplitRows,
   buildUnifiedRows,
+  extractSingleHunkPatch,
   getSplitRowWordSegs,
   getUnifiedRowWordSegs,
   type ParsedUnifiedRow,
@@ -193,32 +194,6 @@ interface QueuedReviewComment {
   file: string;
   lineText: string;
   note: string;
-}
-
-function extractSingleHunkPatch(rawLines: string[], hunkIdx: number): string {
-  if (hunkIdx < 0 || hunkIdx >= rawLines.length) return "";
-  let minusLine = "";
-  let plusLine = "";
-  for (let i = hunkIdx - 1; i >= 0; i--) {
-    const l = rawLines[i];
-    if (l.startsWith("+++ ") && !plusLine) plusLine = l;
-    else if (l.startsWith("--- ") && !minusLine) {
-      minusLine = l;
-      break;
-    } else if (l.startsWith("diff --git ")) {
-      break;
-    }
-  }
-  if (!minusLine || !plusLine) return "";
-  const out: string[] = [minusLine, plusLine, rawLines[hunkIdx]];
-  for (let i = hunkIdx + 1; i < rawLines.length; i++) {
-    const l = rawLines[i];
-    if (l.startsWith("@@") || l.startsWith("diff --git ") || l.startsWith("--- ") || l.startsWith("+++ ")) {
-      break;
-    }
-    out.push(l);
-  }
-  return `${out.join("\n")}\n`;
 }
 
 const DIFF_ROW_PX = 20;
@@ -1142,19 +1117,13 @@ export function DiffPane(props: DiffPaneProps) {
   const loadBranches = async () => {
     const seq = ++branchesLoadSeq;
     const dir = props.dir;
-    try {
-      const [br, sync] = await Promise.all([
-        api.gitBranches(dir).catch(() => null),
-        api.gitSyncStatus(dir).catch(() => null),
-      ]);
-      if (seq !== branchesLoadSeq || props.dir !== dir) return;
-      setBranchesData(br);
-      if (sync) setSyncStatus(sync);
-    } catch (err) {
-      if (seq !== branchesLoadSeq || props.dir !== dir) return;
-      setBranchesData(null);
-      setBranchMsg(err instanceof Error ? err.message : "Failed to load branches");
-    }
+    const [br, sync] = await Promise.all([
+      api.gitBranches(dir).catch(() => null),
+      api.gitSyncStatus(dir).catch(() => null),
+    ]);
+    if (seq !== branchesLoadSeq || props.dir !== dir) return;
+    setBranchesData(br);
+    if (sync) setSyncStatus(sync);
   };
 
   const runBranchAction = async (action: "switch" | "create", branch: string) => {
@@ -2192,72 +2161,22 @@ export function DiffPane(props: DiffPaneProps) {
             >
               ↻
             </button>
-            <button
-              type="button"
-              class={`icon-btn ${props.zenFocused ? "active" : ""}`}
-              title="Focus diff / PR view (Alt+F)"
-              aria-label={props.zenFocused ? "Unfocus diff pane" : "Focus diff pane"}
-              onClick={(e) => {
-                e.stopPropagation();
-                props.onToggleZenFocus();
-              }}
-            >
-              {props.zenFocused ? "⤡" : "⤢"}
-            </button>
-            <Show when={!props.zenFocused}>
-              <button
-                type="button"
-                class="icon-btn"
-                title="Cycle column width (Alt+R)"
-                aria-label="Cycle column width"
-                onClick={(e) => {
-                  e.stopPropagation();
-                  props.onCycleWidth();
-                }}
-              >
-                {WIDTH_LABELS[props.columnWidth]}
-              </button>
-              <Show when={props.isStacked}>
-                <button
-                  type="button"
-                  class="icon-btn"
-                  title="Expel pane (Alt+E)"
-                  aria-label="Expel pane"
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    props.onExpel();
-                  }}
-                >
-                  ↗
-                </button>
-              </Show>
-              <Show when={!props.isStacked && props.canConsumeRight}>
-                <button
-                  type="button"
-                  class="icon-btn"
-                  title="Stack right column (Alt+C)"
-                  aria-label="Stack right column"
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    props.onConsumeRight();
-                  }}
-                >
-                  ⇳
-                </button>
-              </Show>
-              <button
-                type="button"
-                class="icon-btn"
-                title="Close pane (Alt+W)"
-                aria-label="Close diff pane"
-                onClick={(e) => {
-                  e.stopPropagation();
-                  props.onClosePane();
-                }}
-              >
-                ×
-              </button>
-            </Show>
+            <PaneHeaderActions
+              zenFocused={props.zenFocused}
+              columnWidth={props.columnWidth}
+              isStacked={props.isStacked}
+              canConsumeRight={props.canConsumeRight}
+              focusTitle="Focus diff / PR view (Alt+F)"
+              focusAriaLabel="Focus diff pane"
+              unfocusAriaLabel="Unfocus diff pane"
+              closeTitle="Close pane (Alt+W)"
+              closeAriaLabel="Close diff pane"
+              onToggleZenFocus={props.onToggleZenFocus}
+              onCycleWidth={props.onCycleWidth}
+              onExpel={props.onExpel}
+              onConsumeRight={props.onConsumeRight}
+              onClose={props.onClosePane}
+            />
           </div>
         </Show>
       </header>
@@ -3394,20 +3313,41 @@ export function DiffPane(props: DiffPaneProps) {
                   <Show
                     when={visibleDiffChunks().length > 0}
                     fallback={
-                      <UnifiedDiffView
-                        diff={activeDiffText()}
-                        fileHint={selectedFile()}
-                        mode={diffMode()}
-                        wrapLines={wrapLines()}
-                        auditFindings={auditRes()?.findings}
-                        onCommentLine={handleLineComment}
-                        onQueueComment={handleQueueComment}
-                        onHunkAction={
-                          diffScope() === "uncommitted"
-                            ? (patch, action) => void runHunkAction(patch, action)
-                            : undefined
+                      <Show
+                        when={allDiffChunks().length === 0}
+                        fallback={
+                          <div class="files-empty" style="display:flex;flex-direction:column;align-items:center;gap:8px;padding:24px;">
+                            <span>
+                              No changed files match the current filter ({allDiffChunks().length} hidden).
+                            </span>
+                            <button
+                              type="button"
+                              class="mini-btn"
+                              onClick={() => {
+                                setFileFilterQuery("");
+                                setHideTests(false);
+                              }}
+                            >
+                              Clear filters
+                            </button>
+                          </div>
                         }
-                      />
+                      >
+                        <UnifiedDiffView
+                          diff={activeDiffText()}
+                          fileHint={selectedFile()}
+                          mode={diffMode()}
+                          wrapLines={wrapLines()}
+                          auditFindings={auditRes()?.findings}
+                          onCommentLine={handleLineComment}
+                          onQueueComment={handleQueueComment}
+                          onHunkAction={
+                            diffScope() === "uncommitted"
+                              ? (patch, action) => void runHunkAction(patch, action)
+                              : undefined
+                          }
+                        />
+                      </Show>
                     }
                   >
                     <Show when={diffCardsRange().topPad > 0}>

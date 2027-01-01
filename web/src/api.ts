@@ -24,10 +24,6 @@ let activeApiTarget: ApiTarget | null = null;
 
 let runsEtagCache: { targetKey: string; etag: string; data: RunRecord[] } | null = null;
 
-export function clearRunsListCache(): void {
-  runsEtagCache = null;
-}
-
 type ApiTargetChangeListener = (target: ApiTarget | null) => void;
 const apiTargetChangeListeners = new Set<ApiTargetChangeListener>();
 
